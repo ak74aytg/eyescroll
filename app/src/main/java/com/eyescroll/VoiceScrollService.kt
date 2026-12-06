@@ -15,6 +15,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -353,70 +354,136 @@ class VoiceScrollService : Service() {
         setStatus("Planning command with your configured LLM")
         commandExecutor.execute {
             if (commandSequence.get() != sequence || !commandModeEnabled || stopping) return@execute
+            val consoleId = AgentConsoleStore.start(command)
             try {
                 val config = EyeScrollSettings.llmConfig(this)
-                val screen = ScrollAccessibilityService.snapshotVisibleUi()
                 val installedApps = appsBySpokenName.values.map { it.displayName }.distinct()
-                val agent = LlmCommandAgent(config)
-                val plan = agent.plan(command, screen.packageName, screen.labels, installedApps)
-                if (!commandModeEnabled || stopping || commandSequence.get() != sequence || !EyeScrollSettings.isLlmEnabled(this)) return@execute
-                setStatus("Checking the command plan for safety")
-                val review = agent.review(command, plan)
-                if (commandSequence.get() != sequence || !EyeScrollSettings.isLlmEnabled(this)) return@execute
-                if (!review.safe) {
-                    setStatus("Command blocked by safety review · ${review.reason.take(100)}")
-                    return@execute
+                val agent = LlmCommandAgent(config) { phase, response ->
+                    AgentConsoleStore.addReply(consoleId, phase, response)
                 }
-                setStatus("Approved · ${plan.summary.take(100)}")
-                for ((index, action) in plan.actions.withIndex()) {
-                    if (!commandModeEnabled || stopping || commandSequence.get() != sequence || !EyeScrollSettings.isLlmEnabled(this)) break
-                    if (!executePlannedAction(action)) {
-                        setStatus("Stopped · an action was disabled, unavailable, or no longer visible")
+                val history = mutableListOf<String>()
+                for (stepNumber in 1..MAX_AGENT_STEPS) {
+                    if (!agentSessionIsCurrent(sequence)) return@execute
+                    val screen = ScrollAccessibilityService.captureScreenTree()
+                    val step = agent.nextStep(command, screen.toJson(), history, installedApps)
+                    if (!agentSessionIsCurrent(sequence)) return@execute
+                    if (step.done) {
+                        val summary = step.summary.take(140).ifBlank { "Complex request finished" }
+                        AgentConsoleStore.addReply(consoleId, "Agent status", summary)
+                        setStatus(summary)
                         return@execute
                     }
-                    if (index < plan.actions.lastIndex) Thread.sleep(ACTION_DELAY_MS)
+                    val action = step.action ?: error("The LLM did not provide the next action.")
+                    if (!isAgentActionEnabled(action)) {
+                        val reason = "Stopped · enable ${action.type.replace('_', ' ')} in Settings to continue"
+                        AgentConsoleStore.addReply(consoleId, "Agent status", reason)
+                        setStatus(reason)
+                        return@execute
+                    }
+                    val targetContext = if (action.nodeId.isNotBlank()) screen.contextFor(action.nodeId) else JSONArray()
+                    setStatus("Safety review · ${step.summary.take(80)}")
+                    val review = agent.review(command, action, targetContext, history)
+                    if (!agentSessionIsCurrent(sequence)) return@execute
+                    if (!review.safe) {
+                        val reason = "Action stopped by safety review · ${review.reason.take(100)}"
+                        AgentConsoleStore.addReply(consoleId, "Agent status", reason)
+                        setStatus(reason)
+                        return@execute
+                    }
+                    val result = executeAgentAction(action)
+                    when (result) {
+                        AgentActionResult.BLOCKED -> return@execute
+                        AgentActionResult.STALE -> history.add("$stepNumber: target changed; inspect the new screen")
+                        AgentActionResult.DONE -> {
+                            history.add("$stepNumber: ${step.summary.take(100)} (${action.type})")
+                            setStatus("Step $stepNumber · ${step.summary.take(100)}")
+                            if (action.type != "wait") Thread.sleep(AFTER_ACTION_DELAY_MS)
+                        }
+                    }
                 }
-                if (commandModeEnabled && !stopping) setStatus("Complex command finished")
+                if (agentSessionIsCurrent(sequence)) {
+                    val reason = "Paused after $MAX_AGENT_STEPS steps to prevent a stuck loop"
+                    AgentConsoleStore.addReply(consoleId, "Agent status", reason)
+                    setStatus(reason)
+                }
             } catch (error: Exception) {
                 Log.w(TAG, "Complex command failed", error)
-                if (!stopping) setStatus("Complex command failed · check LLM settings and connection")
+                val reason = "${error.javaClass.simpleName}: ${error.message ?: "LLM request failed"}".take(500)
+                AgentConsoleStore.addReply(consoleId, "Agent error", reason)
+                if (agentSessionIsCurrent(sequence)) setStatus("Agent paused · check the current screen and LLM connection")
             }
         }
     }
 
-    private fun executePlannedAction(action: LlmCommandAgent.Action): Boolean {
-        val commandKey = when (action.type) {
-            "open_app" -> EyeScrollSettings.COMMAND_OPEN_APP
-            "tap_text" -> EyeScrollSettings.COMMAND_SCREEN_INTERACTION
-            "tap_center" -> EyeScrollSettings.COMMAND_TAP
-            "back" -> EyeScrollSettings.COMMAND_BACK
-            "scroll_up" -> EyeScrollSettings.COMMAND_SCROLL_UP
-            "scroll_down" -> EyeScrollSettings.COMMAND_SCROLL_DOWN
-            "swipe_left" -> EyeScrollSettings.COMMAND_SWIPE_LEFT
-            "swipe_right" -> EyeScrollSettings.COMMAND_SWIPE_RIGHT
+    private fun agentSessionIsCurrent(sequence: Long): Boolean =
+        !stopping && commandModeEnabled && commandSequence.get() == sequence && EyeScrollSettings.isLlmEnabled(this)
+
+    private fun isAgentActionEnabled(action: LlmCommandAgent.Action): Boolean {
+        val required = when (action.type) {
+            "open_app" -> listOf(EyeScrollSettings.COMMAND_OPEN_APP)
+            "click_node" -> listOf(EyeScrollSettings.COMMAND_SCREEN_INTERACTION)
+            "long_click_node" -> listOf(EyeScrollSettings.COMMAND_SCREEN_INTERACTION, EyeScrollSettings.COMMAND_LONG_PRESS)
+            "set_text" -> listOf(EyeScrollSettings.COMMAND_SCREEN_INTERACTION, EyeScrollSettings.COMMAND_TEXT_INPUT)
+            "drag_node" -> listOf(EyeScrollSettings.COMMAND_SCREEN_INTERACTION, EyeScrollSettings.COMMAND_DRAG)
+            "scroll_node" -> listOf(
+                EyeScrollSettings.COMMAND_SCREEN_INTERACTION,
+                EyeScrollSettings.COMMAND_SCROLL_CONTAINER,
+                when (action.direction) {
+                    "up" -> EyeScrollSettings.COMMAND_SCROLL_UP
+                    "down" -> EyeScrollSettings.COMMAND_SCROLL_DOWN
+                    "left" -> EyeScrollSettings.COMMAND_SWIPE_LEFT
+                    else -> EyeScrollSettings.COMMAND_SWIPE_RIGHT
+                }
+            )
+            "swipe" -> listOf(
+                if (action.direction == "up") EyeScrollSettings.COMMAND_SCROLL_DOWN
+                else if (action.direction == "down") EyeScrollSettings.COMMAND_SCROLL_UP
+                else if (action.direction == "left") EyeScrollSettings.COMMAND_SWIPE_LEFT
+                else EyeScrollSettings.COMMAND_SWIPE_RIGHT
+            )
+            "back" -> listOf(EyeScrollSettings.COMMAND_BACK)
+            "home" -> listOf(EyeScrollSettings.COMMAND_CLOSE_ALL)
+            "open_system_panel" -> listOf(EyeScrollSettings.COMMAND_SYSTEM_NAVIGATION)
+            "wait" -> emptyList()
             else -> return false
         }
-        if (!EyeScrollSettings.isCommandEnabled(this, commandKey)) return false
+        return required.all { EyeScrollSettings.isCommandEnabled(this, it) }
+    }
+
+    private fun executeAgentAction(action: LlmCommandAgent.Action): AgentActionResult {
         return when (action.type) {
             "open_app" -> {
-                val app = appsBySpokenName[LaunchableAppCatalog.normalize(action.value)] ?: return false
-                startActivity(app.launchIntent())
-                true
+                val app = appsBySpokenName[LaunchableAppCatalog.normalize(action.value)] ?: return AgentActionResult.BLOCKED
+                try {
+                    startActivity(app.launchIntent())
+                    AgentActionResult.DONE
+                } catch (error: RuntimeException) {
+                    Log.w(TAG, "Android blocked agent app launch for ${app.displayName}", error)
+                    AgentActionResult.BLOCKED
+                }
             }
-            "tap_text" -> EyeScrollSettings.isCommandEnabled(this, EyeScrollSettings.COMMAND_TAP) &&
-                ScrollAccessibilityService.tapVisibleText(action.value)
-            "tap_center" -> {
-                ScrollAccessibilityService.tapCenter()
-                true
+            "click_node", "long_click_node", "set_text", "scroll_node", "drag_node" -> {
+                val operation = when (action.type) {
+                    "click_node" -> "click"
+                    "long_click_node" -> "long_click"
+                    "set_text" -> "set_text"
+                    "scroll_node" -> "scroll"
+                    else -> "drag"
+                }
+                if (ScrollAccessibilityService.performScreenNodeAction(
+                        action.nodeId, action.signature, operation, action.value, action.direction, action.coordinates
+                    )) AgentActionResult.DONE else AgentActionResult.STALE
             }
-            "back" -> ScrollAccessibilityService.goBack()
-            "scroll_up" -> { ScrollAccessibilityService.scrollUp(); true }
-            "scroll_down" -> { ScrollAccessibilityService.scrollDown(); true }
-            "swipe_left" -> { ScrollAccessibilityService.swipeLeft(); true }
-            "swipe_right" -> { ScrollAccessibilityService.swipeRight(); true }
-            else -> false
+            "swipe" -> if (ScrollAccessibilityService.swipe(action.direction)) AgentActionResult.DONE else AgentActionResult.STALE
+            "back" -> if (ScrollAccessibilityService.goBack()) AgentActionResult.DONE else AgentActionResult.STALE
+            "home" -> if (ScrollAccessibilityService.goHome()) AgentActionResult.DONE else AgentActionResult.STALE
+            "open_system_panel" -> if (ScrollAccessibilityService.openSystemPanel(action.value)) AgentActionResult.DONE else AgentActionResult.STALE
+            "wait" -> { Thread.sleep(action.durationMs); AgentActionResult.DONE }
+            else -> AgentActionResult.BLOCKED
         }
     }
+
+    private enum class AgentActionResult { DONE, STALE, BLOCKED }
 
     private fun fail(message: String, error: Exception) {
         Log.e(TAG, message, error)
@@ -515,7 +582,8 @@ class VoiceScrollService : Service() {
         private const val MODE_INDICATOR_DURATION_MS = 2_800L
         private const val ACTION_STOP = "com.eyescroll.action.STOP_VOICE_SCROLL"
         private const val SAMPLE_RATE_HZ = 16_000f
-        private const val ACTION_DELAY_MS = 800L
+        private const val AFTER_ACTION_DELAY_MS = 850L
+        private const val MAX_AGENT_STEPS = 30
         private const val RECOGNITION_DEDUPE_MS = 1_200L
 
 

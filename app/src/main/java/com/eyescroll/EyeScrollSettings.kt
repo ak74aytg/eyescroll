@@ -29,6 +29,11 @@ internal object EyeScrollSettings {
     const val COMMAND_VOLUME_UP = "volume_up"
     const val COMMAND_VOLUME_DOWN = "volume_down"
     const val COMMAND_SCREEN_INTERACTION = "screen_interaction"
+    const val COMMAND_LONG_PRESS = "long_press"
+    const val COMMAND_TEXT_INPUT = "text_input"
+    const val COMMAND_SCROLL_CONTAINER = "scroll_container"
+    const val COMMAND_DRAG = "drag"
+    const val COMMAND_SYSTEM_NAVIGATION = "system_navigation"
 
     val commandOptions = listOf(
         COMMAND_SCROLL_UP to "Scroll up",
@@ -47,7 +52,12 @@ internal object EyeScrollSettings {
         COMMAND_MUTE to "Mute ringer",
         COMMAND_VOLUME_UP to "Volume up",
         COMMAND_VOLUME_DOWN to "Volume down",
-        COMMAND_SCREEN_INTERACTION to "Tap visible screen items (LLM)"
+        COMMAND_SCREEN_INTERACTION to "Tap visible screen items (LLM)",
+        COMMAND_LONG_PRESS to "Long press screen items (LLM)",
+        COMMAND_TEXT_INPUT to "Enter text into fields (LLM)",
+        COMMAND_SCROLL_CONTAINER to "Scroll app containers (LLM)",
+        COMMAND_DRAG to "Drag controls (LLM)",
+        COMMAND_SYSTEM_NAVIGATION to "Open notifications, quick settings, Recents (LLM)"
     )
 
     data class LlmConfig(val endpoint: String, val model: String, val apiKey: String)

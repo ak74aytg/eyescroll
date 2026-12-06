@@ -3,16 +3,21 @@ package com.eyescroll
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
+import android.os.Bundle
 import android.os.SystemClock
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityEvent
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
-/** Dispatches user-requested gestures and exposes visible labels only when optional LLM planning is requested. */
+/** Dispatches user-requested gestures and provides a structured accessibility tree for optional LLM planning. */
 class ScrollAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -50,79 +55,316 @@ class ScrollAccessibilityService : AccessibilityService() {
 
         fun goHome(): Boolean = instance?.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME) ?: false
 
-        data class VisibleUiSnapshot(val packageName: String, val labels: List<String>)
+        fun openSystemPanel(action: String): Boolean {
+            val service = instance ?: return false
+            val globalAction = when (action) {
+                "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
+                "notifications" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
+                "quick_settings" -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
+                else -> return false
+            }
+            return service.performGlobalAction(globalAction)
+        }
 
-        fun snapshotVisibleUi(): VisibleUiSnapshot {
-            val service = instance ?: return VisibleUiSnapshot("", emptyList())
+        data class ScreenNode(
+            val id: String,
+            val parentId: String?,
+            val className: String,
+            val label: String,
+            val viewId: String,
+            val bounds: Rect,
+            val clickable: Boolean,
+            val longClickable: Boolean,
+            val scrollable: Boolean,
+            val editable: Boolean,
+            val focusable: Boolean,
+            val enabled: Boolean,
+            val checked: Boolean,
+            val selected: Boolean,
+            val password: Boolean,
+            val signature: String
+        ) {
+            fun toJson(): JSONObject = JSONObject()
+                .put("id", id)
+                .put("parent", parentId ?: JSONObject.NULL)
+                .put("class", className.substringAfterLast('.'))
+                .put("label", label)
+                .put("view_id", viewId)
+                .put("bounds", JSONArray().put(bounds.left).put(bounds.top).put(bounds.right).put(bounds.bottom))
+                .put("clickable", clickable)
+                .put("long_clickable", longClickable)
+                .put("scrollable", scrollable)
+                .put("editable", editable)
+                .put("focusable", focusable)
+                .put("enabled", enabled)
+                .put("checked", checked)
+                .put("selected", selected)
+                .put("password", password)
+                .put("signature", signature)
+        }
+
+        data class ScreenSnapshot(
+            val packageName: String,
+            val width: Int,
+            val height: Int,
+            val nodes: List<ScreenNode>
+        ) {
+            fun toJson(): JSONObject = JSONObject()
+                .put("package", packageName)
+                .put("screen", JSONArray().put(width).put(height))
+                .put("nodes", JSONArray().apply { nodes.forEach { put(it.toJson()) } })
+
+            fun node(id: String): ScreenNode? = nodes.firstOrNull { it.id == id }
+
+            fun contextFor(id: String): JSONArray {
+                val target = node(id) ?: return JSONArray()
+                val ancestors = generateSequence(target.parentId) { node(it)?.parentId }.toSet()
+                return JSONArray().apply {
+                    nodes.filter { it.id == target.id || it.id in ancestors }.forEach { put(it.toJson()) }
+                }
+            }
+        }
+
+        fun captureScreenTree(): ScreenSnapshot {
+            val service = instance ?: return ScreenSnapshot("", 0, 0, emptyList())
             return service.runOnMain {
-                val root = service.rootInActiveWindow ?: return@runOnMain VisibleUiSnapshot(foregroundPackageName.orEmpty(), emptyList())
-                val labels = mutableListOf<String>()
+                val root = service.rootInActiveWindow
+                    ?: return@runOnMain ScreenSnapshot(foregroundPackageName.orEmpty(), 0, 0, emptyList())
+                val activePackage = root.packageName?.toString().orEmpty()
+                val nodes = mutableListOf<ScreenNode>()
                 try {
-                    collectLabels(root, labels)
+                    collectScreenNodes(root, "0", null, nodes)
                 } finally {
                     root.recycle()
                 }
-                VisibleUiSnapshot(foregroundPackageName.orEmpty(), labels.distinct().take(MAX_UI_LABELS))
-            } ?: VisibleUiSnapshot("", emptyList())
+                val metrics = service.resources.displayMetrics
+                ScreenSnapshot(activePackage, metrics.widthPixels, metrics.heightPixels, nodes)
+            } ?: ScreenSnapshot("", 0, 0, emptyList())
         }
 
-        fun tapVisibleText(target: String): Boolean {
+        fun performScreenNodeAction(
+            nodeId: String,
+            expectedSignature: String,
+            operation: String,
+            value: String = "",
+            direction: String = "",
+            coordinates: List<Float> = emptyList()
+        ): Boolean {
             val service = instance ?: return false
-            val normalizedTarget = LaunchableAppCatalog.normalize(target)
-            if (normalizedTarget.isBlank()) return false
             return service.runOnMain {
                 val root = service.rootInActiveWindow ?: return@runOnMain false
                 try {
-                    clickMatchingNode(root, normalizedTarget)
+                    withNodeAtPath(root, nodeId) { node ->
+                        if (nodeSignature(node) != expectedSignature || !node.isVisibleToUser || !node.isEnabled) return@withNodeAtPath false
+                        when (operation) {
+                            "click" -> clickNode(service, node)
+                            "long_click" -> longClickNode(service, node)
+                            "set_text" -> setNodeText(node, value)
+                            "scroll" -> scrollNode(service, node, direction)
+                            "drag" -> dragNode(service, node, coordinates)
+                            else -> false
+                        }
+                    }
                 } finally {
                     root.recycle()
                 }
             } ?: false
         }
 
-        private fun collectLabels(node: AccessibilityNodeInfo, labels: MutableList<String>) {
-            if (labels.size >= MAX_UI_LABELS) return
-            if (node.isVisibleToUser) {
-                listOf(node.text, node.contentDescription).forEach { value ->
-                    val label = value?.toString()?.trim().orEmpty()
-                    if (label.isNotBlank() && label.length <= MAX_LABEL_LENGTH) labels.add(label)
-                }
-                for (index in 0 until node.childCount) {
-                    val child = node.getChild(index) ?: continue
-                    try {
-                        collectLabels(child, labels)
-                    } finally {
-                        child.recycle()
-                    }
-                    if (labels.size >= MAX_UI_LABELS) break
-                }
+        fun swipe(direction: String): Boolean {
+            if (instance == null) return false
+            return when (direction) {
+                "up" -> scroll(towardTop = false)
+                "down" -> scroll(towardTop = true)
+                "left" -> swipeHorizontally(towardLeft = true)
+                "right" -> swipeHorizontally(towardLeft = false)
+                else -> false
             }
         }
 
-        private fun clickMatchingNode(node: AccessibilityNodeInfo, target: String): Boolean {
-            if (!node.isVisibleToUser) return false
-            val nodeText = LaunchableAppCatalog.normalize(node.text?.toString().orEmpty())
-            val nodeDescription = LaunchableAppCatalog.normalize(node.contentDescription?.toString().orEmpty())
-            if (nodeText == target || nodeDescription == target) {
-                if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-                val parent = node.parent
-                if (parent != null) {
-                    try {
-                        if (parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-                    } finally {
-                        parent.recycle()
-                    }
-                }
-            }
+        private fun collectScreenNodes(
+            node: AccessibilityNodeInfo,
+            id: String,
+            parentId: String?,
+            output: MutableList<ScreenNode>
+        ) {
+            if (output.size >= MAX_SCREEN_NODES || !node.isVisibleToUser) return
+            val bounds = Rect().also(node::getBoundsInScreen)
+            val editable = node.isEditable
+            val password = node.isPassword
+            val text = if (!editable && !password) node.text?.toString().orEmpty().take(MAX_LABEL_LENGTH) else ""
+            val description = if (!password) node.contentDescription?.toString().orEmpty().take(MAX_LABEL_LENGTH) else ""
+            val hint = node.hintText?.toString().orEmpty().take(MAX_LABEL_LENGTH)
+            val label = listOf(text, description, hint).filter { it.isNotBlank() }.distinct().joinToString(" | ")
+            val viewId = node.viewIdResourceName.orEmpty().take(MAX_LABEL_LENGTH)
+            output.add(
+                ScreenNode(
+                    id = id,
+                    parentId = parentId,
+                    className = node.className?.toString().orEmpty(),
+                    label = label,
+                    viewId = viewId,
+                    bounds = bounds,
+                    clickable = node.isClickable,
+                    longClickable = node.isLongClickable,
+                    scrollable = node.isScrollable,
+                    editable = editable,
+                    focusable = node.isFocusable,
+                    enabled = node.isEnabled,
+                    checked = node.isChecked,
+                    selected = node.isSelected,
+                    password = password,
+                    signature = nodeSignature(node)
+                )
+            )
             for (index in 0 until node.childCount) {
+                if (output.size >= MAX_SCREEN_NODES) break
                 val child = node.getChild(index) ?: continue
                 try {
-                    if (clickMatchingNode(child, target)) return true
+                    collectScreenNodes(child, "$id.$index", id, output)
                 } finally {
                     child.recycle()
                 }
             }
-            return false
+        }
+
+        private fun nodeSignature(node: AccessibilityNodeInfo): String {
+            val bounds = Rect().also(node::getBoundsInScreen)
+            val editable = node.isEditable
+            val password = node.isPassword
+            val text = if (!editable && !password) node.text?.toString().orEmpty() else ""
+            val description = if (!password) node.contentDescription?.toString().orEmpty() else ""
+            val source = listOf(
+                node.className?.toString().orEmpty(), node.viewIdResourceName.orEmpty(), text, description,
+                "${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}",
+                node.hintText?.toString().orEmpty(), node.isClickable.toString(), node.isLongClickable.toString(),
+                node.isScrollable.toString(), editable.toString(), node.isEnabled.toString()
+            ).joinToString("|")
+            return MessageDigest.getInstance("SHA-256").digest(source.toByteArray(Charsets.UTF_8))
+                .take(SIGNATURE_BYTES).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+
+        private fun withNodeAtPath(root: AccessibilityNodeInfo, nodeId: String, action: (AccessibilityNodeInfo) -> Boolean): Boolean {
+            val parts = nodeId.split('.')
+            if (parts.firstOrNull() != "0") return false
+            var current = root
+            var ownsCurrent = false
+            try {
+                for (index in parts.drop(1)) {
+                    val childIndex = index.toIntOrNull() ?: return false
+                    if (childIndex !in 0 until current.childCount) return false
+                    val child = current.getChild(childIndex) ?: return false
+                    if (ownsCurrent) current.recycle()
+                    current = child
+                    ownsCurrent = true
+                }
+                return action(current)
+            } finally {
+                if (ownsCurrent) current.recycle()
+            }
+        }
+
+        private fun clickNode(service: ScrollAccessibilityService, node: AccessibilityNodeInfo): Boolean {
+            if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            var parent = node.parent
+            while (parent != null) {
+                if (parent.isClickable) {
+                    val clicked = parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    val next = parent.parent
+                    parent.recycle()
+                    if (clicked) return true
+                    parent = next
+                } else {
+                    val next = parent.parent
+                    parent.recycle()
+                    parent = next
+                }
+            }
+            val bounds = Rect().also(node::getBoundsInScreen)
+            return tapBounds(service, bounds)
+        }
+
+        private fun longClickNode(service: ScrollAccessibilityService, node: AccessibilityNodeInfo): Boolean {
+            if (node.isLongClickable && node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) return true
+            var parent = node.parent
+            while (parent != null) {
+                if (parent.isLongClickable) {
+                    val clicked = parent.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)
+                    val next = parent.parent
+                    parent.recycle()
+                    if (clicked) return true
+                    parent = next
+                } else {
+                    val next = parent.parent
+                    parent.recycle()
+                    parent = next
+                }
+            }
+            val bounds = Rect().also(node::getBoundsInScreen)
+            return dispatchPath(service, pointPath(bounds), LONG_PRESS_MS, "Long press")
+        }
+
+        private fun setNodeText(node: AccessibilityNodeInfo, value: String): Boolean {
+            if (!node.isEditable) return false
+            return node.performAction(
+                AccessibilityNodeInfo.ACTION_SET_TEXT,
+                Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+            )
+        }
+
+        private fun scrollNode(service: ScrollAccessibilityService, node: AccessibilityNodeInfo, direction: String): Boolean {
+            val forward = direction == "down" || direction == "right"
+            if (node.isScrollable) {
+                val action = if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                if (node.performAction(action)) return true
+            }
+            val bounds = Rect().also(node::getBoundsInScreen)
+            if (bounds.width() <= 1 || bounds.height() <= 1) return false
+            val path = Path()
+            when (direction) {
+                // A scroll direction describes content movement, opposite to the finger movement.
+                "up" -> { path.moveTo(bounds.exactCenterX(), bounds.top + bounds.height() * 0.2f); path.lineTo(bounds.exactCenterX(), bounds.top + bounds.height() * 0.8f) }
+                "down" -> { path.moveTo(bounds.exactCenterX(), bounds.top + bounds.height() * 0.8f); path.lineTo(bounds.exactCenterX(), bounds.top + bounds.height() * 0.2f) }
+                "left" -> { path.moveTo(bounds.left + bounds.width() * 0.2f, bounds.exactCenterY()); path.lineTo(bounds.left + bounds.width() * 0.8f, bounds.exactCenterY()) }
+                "right" -> { path.moveTo(bounds.left + bounds.width() * 0.8f, bounds.exactCenterY()); path.lineTo(bounds.left + bounds.width() * 0.2f, bounds.exactCenterY()) }
+                else -> return false
+            }
+            return dispatchPath(service, path, SCROLL_DURATION_MS, "Node scroll")
+        }
+
+        private fun dragNode(service: ScrollAccessibilityService, node: AccessibilityNodeInfo, coordinates: List<Float>): Boolean {
+            if (coordinates.size != 4 || coordinates.any { it !in 0f..1f }) return false
+            val bounds = Rect().also(node::getBoundsInScreen)
+            if (bounds.width() <= 1 || bounds.height() <= 1) return false
+            val path = Path().apply {
+                moveTo(bounds.left + bounds.width() * coordinates[0], bounds.top + bounds.height() * coordinates[1])
+                lineTo(bounds.left + bounds.width() * coordinates[2], bounds.top + bounds.height() * coordinates[3])
+            }
+            return dispatchPath(service, path, DRAG_DURATION_MS, "Node drag")
+        }
+
+        private fun tapBounds(service: ScrollAccessibilityService, bounds: Rect): Boolean {
+            if (bounds.width() <= 1 || bounds.height() <= 1) return false
+            return dispatchPath(service, pointPath(bounds), TAP_DURATION_MS, "Node tap")
+        }
+
+        private fun pointPath(bounds: Rect) = Path().apply {
+            moveTo(bounds.exactCenterX(), bounds.exactCenterY())
+            lineTo(bounds.exactCenterX(), bounds.exactCenterY())
+        }
+
+        private fun dispatchPath(service: ScrollAccessibilityService, path: Path, duration: Long, name: String): Boolean {
+            return try {
+                val gesture = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+                    .build()
+                val accepted = service.dispatchGesture(gesture, null, null)
+                if (!accepted) Log.w(TAG, "System rejected $name")
+                accepted
+            } catch (error: RuntimeException) {
+                Log.e(TAG, "Could not perform $name", error)
+                false
+            }
         }
 
         private fun <T> ScrollAccessibilityService.runOnMain(block: () -> T): T? {
@@ -156,10 +398,10 @@ class ScrollAccessibilityService : AccessibilityService() {
             dispatch(service, path, TAP_DURATION_MS, "Center tap")
         }
 
-        private fun scroll(towardTop: Boolean) {
-            val service = instance ?: return
+        private fun scroll(towardTop: Boolean): Boolean {
+            val service = instance ?: return false
             val now = SystemClock.elapsedRealtime()
-            if (now - lastGestureAt < GESTURE_COOLDOWN_MS) return
+            if (now - lastGestureAt < GESTURE_COOLDOWN_MS) return false
             lastGestureAt = now
             val metrics = service.resources.displayMetrics
             val x = metrics.widthPixels * 0.52f
@@ -172,13 +414,13 @@ class ScrollAccessibilityService : AccessibilityService() {
                     lineTo(x, metrics.heightPixels * 0.25f)
                 }
             }
-            dispatch(service, path, SCROLL_DURATION_MS, "Vertical gesture")
+            return dispatch(service, path, SCROLL_DURATION_MS, "Vertical gesture")
         }
 
-        private fun swipeHorizontally(towardLeft: Boolean) {
-            val service = instance ?: return
+        private fun swipeHorizontally(towardLeft: Boolean): Boolean {
+            val service = instance ?: return false
             val now = SystemClock.elapsedRealtime()
-            if (now - lastGestureAt < GESTURE_COOLDOWN_MS) return
+            if (now - lastGestureAt < GESTURE_COOLDOWN_MS) return false
             lastGestureAt = now
             val metrics = service.resources.displayMetrics
             val y = metrics.heightPixels * 0.52f
@@ -191,7 +433,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                     lineTo(metrics.widthPixels * 0.82f, y)
                 }
             }
-            dispatch(service, path, SCROLL_DURATION_MS, "Horizontal gesture")
+            return dispatch(service, path, SCROLL_DURATION_MS, "Horizontal gesture")
         }
 
         private fun dispatch(
@@ -199,7 +441,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             path: Path,
             durationMs: Long,
             gestureName: String
-        ) {
+        ): Boolean {
             try {
                 val gesture = GestureDescription.Builder()
                     .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
@@ -214,8 +456,10 @@ class ScrollAccessibilityService : AccessibilityService() {
                     }
                 }, null)
                 if (!accepted) Log.e(TAG, "System rejected $gestureName")
+                return accepted
             } catch (error: RuntimeException) {
                 Log.e(TAG, "Could not dispatch $gestureName", error)
+                return false
             }
         }
 
@@ -223,8 +467,11 @@ class ScrollAccessibilityService : AccessibilityService() {
         private const val SCROLL_DURATION_MS = 320L
         private const val TAP_DURATION_MS = 80L
         private const val MAIN_THREAD_WAIT_MS = 2_000L
-        private const val MAX_UI_LABELS = 80
+        private const val MAX_SCREEN_NODES = 160
         private const val MAX_LABEL_LENGTH = 160
+        private const val SIGNATURE_BYTES = 8
+        private const val LONG_PRESS_MS = 800L
+        private const val DRAG_DURATION_MS = 500L
     }
 
     override fun onServiceConnected() {

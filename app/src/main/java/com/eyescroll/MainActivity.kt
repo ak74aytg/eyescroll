@@ -21,6 +21,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.text.DateFormat
+import java.util.Date
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -44,7 +46,7 @@ class MainActivity : AppCompatActivity() {
     private var apiKeyField: EditText? = null
     private var apiKeyState: TextView? = null
 
-    private enum class Screen { HOME, SETTINGS }
+    private enum class Screen { HOME, CONSOLE, SETTINGS }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -76,7 +78,7 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (selectedScreen == Screen.SETTINGS) showScreen(Screen.HOME) else finish()
+                if (selectedScreen != Screen.HOME) showScreen(Screen.HOME) else finish()
             }
         })
     }
@@ -84,6 +86,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (selectedScreen == Screen.HOME && ::setupStatus.isInitialized) updateSetupStatus()
+        if (selectedScreen == Screen.CONSOLE) showScreen(Screen.CONSOLE)
     }
 
     private fun showScreen(screen: Screen) {
@@ -91,6 +94,7 @@ class MainActivity : AppCompatActivity() {
         screenHost.removeAllViews()
         val content = when (screen) {
             Screen.HOME -> buildHomeScreen()
+            Screen.CONSOLE -> buildConsoleScreen()
             Screen.SETTINGS -> buildSettingsScreen()
         }
         val scroller = ScrollView(this).apply {
@@ -184,6 +188,63 @@ class MainActivity : AppCompatActivity() {
         return content
     }
 
+    private fun buildConsoleScreen(): LinearLayout {
+        val content = pageContent()
+        content.addView(text("LLM CONSOLE", 13f, COLOR_TEAL, bold = true))
+        content.addView(space(14))
+        content.addView(text("Your agent’s replies.", 32f, COLOR_INK, bold = true))
+        content.addView(space(8))
+        content.addView(text("See the planner and safety-review responses for each LLM request. This console stays on this device and clears when EyeScroll’s process is closed.", 14f, COLOR_MUTED))
+        content.addView(space(16))
+
+        val controls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        controls.addView(actionButton("Refresh", tint = COLOR_SURFACE) {
+            showScreen(Screen.CONSOLE)
+        }, LinearLayout.LayoutParams(0, 50.dp, 1f))
+        controls.addView(space(10, horizontal = true))
+        controls.addView(actionButton("Clear console", tint = COLOR_SALMON) {
+            AgentConsoleStore.clear()
+            showScreen(Screen.CONSOLE)
+        }, LinearLayout.LayoutParams(0, 50.dp, 1f))
+        content.addView(controls)
+        content.addView(space(16))
+
+        val sessions = AgentConsoleStore.snapshot()
+        if (sessions.isEmpty()) {
+            val emptyCard = card(COLOR_SURFACE)
+            emptyCard.addView(text("No LLM requests yet", 17f, COLOR_INK, bold = true))
+            emptyCard.addView(text("Turn on LLM support in Settings, then say a complex request after your wake phrase. Direct commands handled by EyeScroll stay local and do not appear here.", 14f, COLOR_MUTED).apply {
+                setPadding(0, 7.dp, 0, 0)
+            })
+            content.addView(emptyCard)
+        } else {
+            sessions.forEach { session ->
+                val sessionCard = card(COLOR_SURFACE)
+                sessionCard.addView(text(DateFormat.getDateTimeInstance().format(Date(session.startedAtMillis)), 12f, COLOR_TEAL, bold = true))
+                sessionCard.addView(space(6))
+                sessionCard.addView(text("YOU ASKED", 11f, COLOR_CORAL, bold = true))
+                sessionCard.addView(consoleBody(session.request, 15f, COLOR_INK, bold = true))
+                session.replies.forEach { reply ->
+                    sessionCard.addView(space(12))
+                    sessionCard.addView(text(reply.phase.uppercase(), 11f, COLOR_TEAL, bold = true))
+                    sessionCard.addView(consoleBody(reply.text, 13f, COLOR_INK))
+                }
+                if (session.replies.isEmpty()) {
+                    sessionCard.addView(space(8))
+                    sessionCard.addView(text("Waiting for the LLM response…", 13f, COLOR_MUTED))
+                }
+                content.addView(sessionCard)
+                content.addView(space(12))
+            }
+        }
+        return content
+    }
+
+    private fun consoleBody(value: String, size: Float, color: Int, bold: Boolean = false) = text(value, size, color, bold).apply {
+        setTextIsSelectable(true)
+        setPadding(0, 4.dp, 0, 0)
+    }
+
     private fun buildSettingsScreen(): LinearLayout {
         val content = pageContent()
         content.addView(text("SETTINGS", 13f, COLOR_TEAL, bold = true))
@@ -222,7 +283,12 @@ class MainActivity : AppCompatActivity() {
                 EyeScrollSettings.COMMAND_TAP -> "Tap the center of the screen."
                 EyeScrollSettings.COMMAND_PLAY, EyeScrollSettings.COMMAND_PAUSE,
                 EyeScrollSettings.COMMAND_STOP, EyeScrollSettings.COMMAND_START -> "This word triggers a center-screen tap."
-                EyeScrollSettings.COMMAND_SCREEN_INTERACTION -> "Allows the LLM to tap an exact visible label."
+                EyeScrollSettings.COMMAND_SCREEN_INTERACTION -> "Allows the LLM to tap or activate a visible screen element."
+                EyeScrollSettings.COMMAND_LONG_PRESS -> "Allows the LLM to press a visible control longer."
+                EyeScrollSettings.COMMAND_TEXT_INPUT -> "Allows the LLM to enter text in an app field."
+                EyeScrollSettings.COMMAND_SCROLL_CONTAINER -> "Allows the LLM to scroll a detected app list or page."
+                EyeScrollSettings.COMMAND_DRAG -> "Allows the LLM to drag a slider or other screen control."
+                EyeScrollSettings.COMMAND_SYSTEM_NAVIGATION -> "Allows the LLM to open system panels and Recents."
                 EyeScrollSettings.COMMAND_CLOSE_ALL -> "Returns to Home; Android keeps background apps."
                 else -> "Allow the voice command “${label.lowercase()}”."
             }
@@ -235,7 +301,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(space(10))
         val llmCard = card(COLOR_YELLOW)
         llmCard.addView(text("Use an LLM for complex spoken requests", 18f, COLOR_INK, bold = true))
-        llmCard.addView(text("Simple commands stay on-device. Complex requests are sent to your configured provider twice: first to create a plan, then for a safety review. When enabled, the request and visible accessibility text may be sent. Audio and screenshots are not sent.", 13f, COLOR_INK).apply {
+        llmCard.addView(text("Direct commands stay on-device. For complex requests, EyeScroll sends the spoken request and a compact accessibility tree (visible labels, element types, coordinates, and parent-child structure) to your configured provider as it plans each step. Each proposed action and its target context is sent separately for safety review. Text needed for a form you explicitly ask it to fill is also sent. It never sends audio or screenshots.", 13f, COLOR_INK).apply {
             setPadding(0, 8.dp, 0, 12.dp)
         })
         val llmSwitch = SwitchCompat(this).apply {
@@ -261,7 +327,7 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     AlertDialog.Builder(this@MainActivity)
                         .setTitle("Allow optional LLM processing?")
-                        .setMessage("For complex requests, EyeScroll will send the spoken command text and visible accessibility labels to the HTTPS provider you configure. It sends no audio or screenshots. The provider may retain submitted text under its own policy.")
+                        .setMessage("For complex tasks, EyeScroll sends your spoken request and a compact accessibility tree with visible labels, element types, coordinates, and hierarchy to the HTTPS provider you configure. It sends each proposed action and its target context for a separate review. If you ask it to fill a form, the text you requested may be sent too. It sends no audio or screenshots. The provider may retain submitted data under its own policy.")
                         .setNegativeButton("Keep disabled") { _, _ -> button.isChecked = false }
                         .setPositiveButton("Enable LLM") { _, _ ->
                             getSharedPreferences(PREFERENCES_NAME, MODE_PRIVATE).edit()
@@ -284,10 +350,10 @@ class MainActivity : AppCompatActivity() {
         val config = EyeScrollSettings.llmConfig(this)
         val configCard = card(COLOR_SURFACE)
         configCard.addView(text("Provider connection", 17f, COLOR_INK, bold = true))
-        configCard.addView(text("Use an HTTPS OpenAI-compatible chat-completions endpoint.", 13f, COLOR_MUTED).apply {
+        configCard.addView(text("Enter the full HTTPS OpenAI-compatible chat-completions URL, including /chat/completions.", 13f, COLOR_MUTED).apply {
             setPadding(0, 5.dp, 0, 12.dp)
         })
-        endpointField = editField("Provider API endpoint URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
+        endpointField = editField("Full provider endpoint URL", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
             setText(config.endpoint)
         }
         modelField = editField("Model name", InputType.TYPE_CLASS_TEXT).apply { setText(config.model) }
@@ -316,7 +382,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(space(18))
         content.addView(text("LLM safety limits", 16f, COLOR_INK, bold = true))
         content.addView(space(5))
-        content.addView(text("The app only executes a fixed list of gestures and app navigation actions. Plans that fail review, use disabled commands, or target text that is no longer visible are stopped.", 13f, COLOR_MUTED))
+        content.addView(text("The agent uses Android Accessibility actions and honors the command switches above. Actions that fail review or target a screen element that has changed are stopped. The Console tab shows its LLM replies for this app session.", 13f, COLOR_MUTED))
         content.addView(space(16))
         return content
     }
@@ -437,8 +503,10 @@ class MainActivity : AppCompatActivity() {
         setPadding(7.dp, 7.dp, 7.dp, 7.dp)
         background = roundedBackground(COLOR_INK, 8.dp)
         val home = navItem("⌂   Home", Screen.HOME)
+        val console = navItem("▤   Console", Screen.CONSOLE)
         val settings = navItem("⚙   Settings", Screen.SETTINGS)
         addView(home, LinearLayout.LayoutParams(0, -1, 1f))
+        addView(console, LinearLayout.LayoutParams(0, -1, 1f))
         addView(settings, LinearLayout.LayoutParams(0, -1, 1f))
     }
 
@@ -453,9 +521,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateNavigationSelection() {
-        if (!::navigationBar.isInitialized || navigationBar.childCount < 2) return
-        for (index in 0..1) {
-            val active = (index == 0 && selectedScreen == Screen.HOME) || (index == 1 && selectedScreen == Screen.SETTINGS)
+        if (!::navigationBar.isInitialized || navigationBar.childCount != 3) return
+        val screens = listOf(Screen.HOME, Screen.CONSOLE, Screen.SETTINGS)
+        screens.forEachIndexed { index, screen ->
+            val active = selectedScreen == screen
             (navigationBar.getChildAt(index) as TextView).apply {
                 setTextColor(if (active) COLOR_INK else COLOR_CREAM)
                 background = if (active) roundedBackground(COLOR_TEAL, 6.dp) else null
@@ -548,7 +617,7 @@ class MainActivity : AppCompatActivity() {
         private const val REQUEST_NOTIFICATIONS = 11
         private const val PREFERENCES_NAME = "eyescroll_preferences"
         private const val ACCESSIBILITY_DISCLOSURE_ACCEPTED = "accessibility_disclosure_accepted_v2"
-        private const val LLM_DATA_DISCLOSURE_ACCEPTED = "llm_data_disclosure_accepted_v1"
+        private const val LLM_DATA_DISCLOSURE_ACCEPTED = "llm_data_disclosure_accepted_v2"
 
         private const val COLOR_CREAM = 0xffffefd2.toInt()
         private const val COLOR_YELLOW = 0xfffff2a5.toInt()

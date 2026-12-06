@@ -1,6 +1,6 @@
 # EyeScroll
 
-EyeScroll is an Android app that sends screen gestures and system actions through spoken commands. Set an assistant name in Settings, then say **“hey [name]”** to activate commands and **“bye [name]”** to pause. Direct gesture, audio, and app navigation commands run locally using Vosk. Optional LLM mode can translate complex requests into reviewed actions.
+EyeScroll is an Android app that sends screen gestures and system actions through spoken commands. Set an assistant name in Settings, then say **“hey [name]”** to activate commands and **“bye [name]”** to pause. Direct gesture, audio, and app navigation commands run locally using Vosk. Optional LLM mode can work through complex requests using the live accessibility tree, with each action reviewed before execution.
 
 ## Build
 
@@ -26,8 +26,9 @@ The microphone remains active while voice scrolling is running so EyeScroll can 
 - `VoiceModelInstaller` downloads and safely extracts the small English Vosk model to app-private storage on first use.
 - `PrivacyPolicyActivity` presents the in-app privacy policy.
 - `EyeScrollSettings` persists command switches, assistant name, provider endpoint/model, and an Android Keystore-encrypted API key.
-- `LlmCommandAgent` makes a plan call and a separate safety-review call for complex requests.
-- `ScrollAccessibilityService` sends horizontal/vertical swipes, a center tap, Back, or Home actions and exposes a live connection status to the main screen.
+- `LlmCommandAgent` plans one action from each fresh accessibility tree and sends each proposed action through a separate safety-review call.
+- The Console tab displays the raw planner and safety-review replies for each complex request. It keeps at most 20 sessions in memory for the current app process; clearing or closing the process removes them.
+- `ScrollAccessibilityService` captures a structured tree, activates visible nodes, enters requested text, scrolls or drags controls, and sends system navigation actions for optional LLM tasks.
 - The project targets SDK 36, uses Android Gradle Plugin 8.10.1, Gradle 8.11.1, Kotlin 2.2.21, and Java/Kotlin bytecode target 17.
 
 ## Known limits
@@ -38,6 +39,7 @@ The microphone remains active while voice scrolling is running so EyeScroll can 
 - Some apps may ignore accessibility swipes or interpret them differently.
 - Android does not let regular apps force-stop other apps. “Close [app]” sends Back only when the named app is foreground; “close all” returns Home but leaves background apps under Android's control.
 - Android may block an app launch requested while EyeScroll is in the background; the voice notification reports this when detected. The installed-app name list is refreshed each time voice mode starts.
-- LLM support is optional and disabled by default. When enabled, complex command text and visible accessibility labels are sent to the configured HTTPS provider twice for planning and safety review; microphone audio and screenshots are never sent. The API key is stored encrypted with Android Keystore.
+- LLM tasks stop after 30 actions. Apps can omit, flatten, or obscure accessibility nodes, so EyeScroll may be unable to understand or operate some screens. Protected Android surfaces may block access, and the agent can only use actions exposed by Android Accessibility and this app.
+- LLM support is optional and disabled by default. Commands EyeScroll already understands stay on-device. When enabled for a complex task, the request and compact structured accessibility tree (visible labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider for each planning step. Each proposed action and target context is sent separately for review; text needed for a form the user explicitly asks to fill may also be sent. Microphone audio and screenshots are never sent. The API key is stored encrypted with Android Keystore.
 - Physical-device behavior still needs verification after building the streaming Vosk version, including first-run model download, repeated commands, mic-indicator continuity, stopping, and battery use.
 - Before a Play Store submission, choose a permanent package ID, host the privacy policy, finish Play Console declarations, and generate the required listing assets. See `PLAY_STORE_RELEASE.md`.
