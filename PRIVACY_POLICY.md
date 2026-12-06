@@ -2,11 +2,11 @@
 
 Last updated: December 6, 2026
 
-EyeScroll provides hands-free vertical scrolling and center-screen tapping using spoken commands.
+EyeScroll provides hands-free screen gestures, app navigation, and audio controls using spoken commands. Optional LLM mode can plan complex spoken requests.
 
 ## Microphone and speech recognition
 
-When voice scrolling is active, EyeScroll captures microphone audio and processes it on the device using Vosk. Say “hey bobby” to activate commands and “bye bobby” to pause them. While paused, other recognized phrases are ignored; the microphone remains active to detect the wake phrase. Audio is not recorded to a file, sent to a speech-recognition server, or retained after processing. Recognition runs only after the user starts voice scrolling. The most recent recognized or unrecognized phrase may appear in the ongoing notification while command mode is active.
+When voice scrolling is active, EyeScroll captures microphone audio and processes it on the device using Vosk. Say “hey [agent name]” to activate commands and “bye [agent name]” to pause them. While paused, other recognized phrases are ignored; the microphone remains active to detect the wake phrase. Audio is not recorded to a file or sent to a speech-recognition server. Voice commands are processed locally. The most recent status may appear in EyeScroll's ongoing notification.
 
 ## Voice model download
 
@@ -14,11 +14,11 @@ The first voice session downloads the English speech model from `alphacephei.com
 
 ## Accessibility service
 
-If enabled, EyeScroll uses Android Accessibility to send a vertical swipe or a tap at the center of the currently open app after a recognized voice command. The in-app test controls can also send a swipe when you use them. The service receives window-state notifications but does not inspect their contents or use them to make scrolling decisions. It does not read screen text, inspect page contents, or send accessibility data to a server. Accessibility can be disabled in Android Settings at any time.
+If enabled, EyeScroll uses Android Accessibility to send horizontal or vertical swipes, center-screen taps, or system Back/Home actions after supported voice commands. “Back” sends one Android Back action. “Close [app name]” sends Back when the named app is currently open. “Close all” returns to Home; Android does not let EyeScroll force-stop apps in the background. When optional LLM mode is enabled for a complex request, EyeScroll reads visible accessibility labels and sends those labels plus the text command to the HTTPS endpoint configured by the user. Audio and screenshots are not sent. With LLM mode off, screen labels are not read for command planning. Accessibility can be disabled in Android Settings at any time.
 
 ## Collection, sharing, and retention
 
-EyeScroll has no account, advertising, analytics, or tracking features. It does not store voice recordings, transcripts, or screen content in app storage. The latest phrase may be shown in the system notification while voice mode is active. The local speech model remains on the device until app data is cleared or the app is uninstalled. EyeScroll does not share user data with other parties.
+EyeScroll has no account, advertising, analytics, or tracking features. It does not store voice recordings, transcripts, or screen content in app storage. The API key is encrypted on-device using Android Keystore. If LLM mode is enabled, the spoken command and visible accessibility labels for a complex task are sent to the user-configured endpoint; that provider handles submitted data under its own terms and retention policy. The local speech model remains on the device until app data is cleared or the app is uninstalled.
 
 ## Children
 

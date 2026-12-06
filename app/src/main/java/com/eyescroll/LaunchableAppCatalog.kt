@@ -21,28 +21,31 @@ internal class LaunchableAppCatalog private constructor(
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
-    fun grammar(): String {
+    fun grammar(agentName: String): String {
         val commands = mutableListOf(
-            "up",
-            "down",
-            "tap",
-            "next",
-            "previous",
-            "scroll up",
-            "scroll down",
-            "go up",
-            "go down"
+            "up", "down", "left", "right", "swipe left", "swipe right",
+            "tap", "tap center", "tap the center of the screen", "tap the middle of the screen",
+            "play", "pause", "stop", "start", "back", "mute", "volume up", "volume down", "close all",
+            "next", "previous", "next reel", "next video", "previous reel", "previous video",
+            "scroll up", "scroll down", "go up", "go down", "go to next reel", "go to next video",
+            "go to previous reel", "go to previous video", "scroll to next reel", "scroll to previous reel",
+            "scroll down a bit", "scroll down a little", "scroll up a bit", "scroll up a little"
         )
-        appsBySpokenName.keys.forEach { commands.add("open $it") }
-
-        val phrases = JSONArray().apply {
-            commands.forEach { put(it) }
-            put("hey bobby")
-            put("bye bobby")
-            commands.forEach { put("hey bobby $it") }
-            put("[unk]")
+        appsBySpokenName.keys.forEach {
+            commands.add("open $it")
+            commands.add("close $it")
         }
-        return phrases.toString()
+
+        val normalizedAgentName = normalize(agentName)
+        val wakePhrase = "hey $normalizedAgentName"
+        val pausePhrase = "bye $normalizedAgentName"
+        return JSONArray().apply {
+            commands.forEach { put(it) }
+            put(wakePhrase)
+            put(pausePhrase)
+            commands.forEach { put("$wakePhrase $it") }
+            put("[unk]")
+        }.toString()
     }
 
     companion object {

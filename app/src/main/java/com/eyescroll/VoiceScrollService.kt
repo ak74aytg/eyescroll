@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -19,14 +20,16 @@ import org.vosk.Model
 import org.vosk.Recognizer
 import org.vosk.android.RecognitionListener
 import org.vosk.android.SpeechService
-import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /** Streams microphone audio into local Vosk recognition for the lifetime of voice mode. */
 class VoiceScrollService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val setupExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val commandExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val commandSequence = AtomicLong(0)
 
     @Volatile private var stopping = false
     private var setupInProgress = false
@@ -34,12 +37,16 @@ class VoiceScrollService : Service() {
     private var recognizer: Recognizer? = null
     private var speechService: SpeechService? = null
     private var appsBySpokenName: Map<String, LaunchableAppCatalog.LaunchableApp> = emptyMap()
-    private var lastUnrecognizedFeedbackAt = 0L
-    private var commandModeEnabled = false
+    private var agentName = "bobby"
+    @Volatile private var commandModeEnabled = false
+    private var lastRecognizedPhrase = ""
+    private var lastRecognizedAt = 0L
 
     override fun onCreate() {
         super.onCreate()
+        agentName = LaunchableAppCatalog.normalize(EyeScrollSettings.agentName(this))
         createNotificationChannel()
+        createModeIndicatorChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -76,7 +83,11 @@ class VoiceScrollService : Service() {
                 val appCatalog = LaunchableAppCatalog.load(packageManager, packageName)
                 val createdModel = Model(directory.absolutePath)
                 loadedModel = createdModel
-                val createdRecognizer = Recognizer(createdModel, SAMPLE_RATE_HZ, appCatalog.grammar())
+                val createdRecognizer = if (EyeScrollSettings.isLlmEnabled(this)) {
+                    Recognizer(createdModel, SAMPLE_RATE_HZ)
+                } else {
+                    Recognizer(createdModel, SAMPLE_RATE_HZ, appCatalog.grammar(agentName))
+                }
                 createdRecognizer.setWords(true)
                 loadedRecognizer = createdRecognizer
                 val createdSpeechService = SpeechService(createdRecognizer, SAMPLE_RATE_HZ)
@@ -101,7 +112,7 @@ class VoiceScrollService : Service() {
                     loadedRecognizer = null
                     loadedModel = null
 
-                    setStatus("Waiting for “hey bobby” · offline")
+                    setStatus("Waiting for “hey $agentName” · ready")
                     if (!readySpeechService.startListening(recognitionListener)) {
                         fail("Could not start microphone capture", IllegalStateException("Vosk audio stream was already active"))
                     }
@@ -146,106 +157,265 @@ class VoiceScrollService : Service() {
         }
         val phrase = result.optString("text")
         val normalizedPhrase = LaunchableAppCatalog.normalize(phrase)
-        val wakePhrase = "$WAKE_PHRASE "
-        val stopPhrase = "$STOP_PHRASE "
+        if (isDuplicateRecognition(normalizedPhrase)) return
+        val wakePhrase = "hey $agentName"
+        val pausePhrase = "bye $agentName"
         val commandPhrase = when {
-            normalizedPhrase == WAKE_PHRASE -> {
+            normalizedPhrase == wakePhrase -> {
+                commandSequence.incrementAndGet()
                 commandModeEnabled = true
-                setStatus("Bobby ready · say a command or “bye bobby”")
+                setStatus("${agentDisplayName()} ready · say a command or “$pausePhrase”")
+                showModeIndicator("${agentDisplayName()} is listening", "Say a supported command")
                 return
             }
-            normalizedPhrase == STOP_PHRASE || normalizedPhrase.startsWith(stopPhrase) -> {
+            normalizedPhrase == pausePhrase || normalizedPhrase.startsWith("$pausePhrase ") -> {
+                commandSequence.incrementAndGet()
                 commandModeEnabled = false
-                setStatus("Bobby paused · say “hey bobby” to resume")
+                setStatus("${agentDisplayName()} paused · say “$wakePhrase” to resume")
+                showModeIndicator("${agentDisplayName()} paused", "Say “$wakePhrase” to resume")
                 return
             }
-            normalizedPhrase.startsWith(wakePhrase) -> {
+            normalizedPhrase.startsWith("$wakePhrase ") -> {
+                if (!commandModeEnabled) {
+                    setStatus("${agentDisplayName()} ready · say a command or “$pausePhrase”")
+                    showModeIndicator("${agentDisplayName()} is listening", "Say a supported command")
+                }
                 commandModeEnabled = true
-                normalizedPhrase.removePrefix(wakePhrase)
+                normalizedPhrase.removePrefix("$wakePhrase ")
             }
             commandModeEnabled -> normalizedPhrase
             else -> return
         }
 
-        if (tryOpenApp(commandPhrase)) return
-        val command = commandFrom(commandPhrase)
-        if (command == null) {
-            val now = SystemClock.elapsedRealtime()
-            if (commandPhrase.isNotBlank() && !commandPhrase.equals("[unk]", ignoreCase = true) && now - lastUnrecognizedFeedbackAt > 3_000L) {
-                lastUnrecognizedFeedbackAt = now
-                setStatus("Heard “${commandPhrase.take(36)}” · try “tap”, “next” or “previous”")
-            }
-            return
-        }
-        if (!ScrollAccessibilityService.isConnected()) {
-            setStatus("Heard “$command” · accessibility disconnected")
-            return
-        }
-        when (command) {
-            "up" -> ScrollAccessibilityService.scrollUp()
-            "down" -> ScrollAccessibilityService.scrollDown()
-            "tap" -> ScrollAccessibilityService.tapCenter()
-        }
-        Log.i(TAG, "Recognized voice command: $command")
-        if (command == "tap") {
-            val confidence = commandConfidence(result, command)
-            val confidenceText = confidence?.let { " · ${it}%" }.orEmpty()
-            setStatus("Listening continuously · tapped center$confidenceText")
-            return
-        }
-        val direction = if (command == "down") "next" else "previous"
-        val confidence = commandConfidence(result, command)
-        val confidenceText = confidence?.let { " · ${it}%" }.orEmpty()
-        setStatus("Listening continuously · heard “$direction”$confidenceText")
+        if (commandPhrase.isBlank() || commandPhrase == "unk") return
+        val sequence = commandSequence.incrementAndGet()
+        if (handleSimpleCommand(commandPhrase)) return
+        if (EyeScrollSettings.isLlmEnabled(this)) processNaturalLanguageCommand(commandPhrase, sequence)
+        else setStatus("Didn't understand · enable the LLM for complex commands")
     }
 
-    private fun tryOpenApp(phrase: String): Boolean {
-        val normalized = LaunchableAppCatalog.normalize(phrase)
-        if (!normalized.startsWith("open ")) return false
+    private fun showModeIndicator(title: String, message: String) {
+        mainHandler.post {
+            getSystemService(NotificationManager::class.java).notify(
+                MODE_INDICATOR_NOTIFICATION_ID,
+                NotificationCompat.Builder(this, MODE_INDICATOR_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                    .setContentTitle(title)
+                    .setContentText(message)
+                    .setCategory(NotificationCompat.CATEGORY_STATUS)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setTimeoutAfter(MODE_INDICATOR_DURATION_MS)
+                    .build()
+            )
+        }
+    }
 
-        val spokenName = normalized.removePrefix("open ").trim()
-        val app = appsBySpokenName[spokenName]
-        if (app == null) {
-            setStatus("No installed app matches “${spokenName.take(30)}”")
+    @Synchronized
+    private fun isDuplicateRecognition(phrase: String): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        val isDuplicate = phrase == lastRecognizedPhrase && now - lastRecognizedAt < RECOGNITION_DEDUPE_MS
+        lastRecognizedPhrase = phrase
+        lastRecognizedAt = now
+        return isDuplicate
+    }
+
+    /** Keep commands this app already understands completely on-device. */
+    private fun handleSimpleCommand(command: String): Boolean {
+        val normalized = LaunchableAppCatalog.normalize(command)
+        val simpleAction = when (normalized) {
+            "down", "next", "scroll down", "go down", "next reel", "next video",
+            "go to next reel", "go to next video", "scroll to next reel", "scroll down a bit", "scroll down a little" -> "down"
+            "up", "previous", "scroll up", "go up", "previous reel", "previous video",
+            "go to previous reel", "go to previous video", "scroll to previous reel", "scroll up a bit", "scroll up a little" -> "up"
+            "left", "swipe left" -> "left"
+            "right", "swipe right" -> "right"
+            "tap", "tap center", "tap the center", "tap the center of the screen", "tap the middle of the screen" -> "tap"
+            "play" -> "play_tap"
+            "pause" -> "pause_tap"
+            "stop" -> "stop_tap"
+            "start" -> "start_tap"
+            "back" -> "back"
+            else -> null
+        }
+        if (simpleAction != null) {
+            val commandKey = when (simpleAction) {
+                "down" -> EyeScrollSettings.COMMAND_SCROLL_DOWN
+                "up" -> EyeScrollSettings.COMMAND_SCROLL_UP
+                "left" -> EyeScrollSettings.COMMAND_SWIPE_LEFT
+                "right" -> EyeScrollSettings.COMMAND_SWIPE_RIGHT
+                "back" -> EyeScrollSettings.COMMAND_BACK
+                "play_tap" -> EyeScrollSettings.COMMAND_PLAY
+                "pause_tap" -> EyeScrollSettings.COMMAND_PAUSE
+                "stop_tap" -> EyeScrollSettings.COMMAND_STOP
+                "start_tap" -> EyeScrollSettings.COMMAND_START
+                else -> EyeScrollSettings.COMMAND_TAP
+            }
+            if (!requireCommandEnabled(commandKey)) return true
+            if (!ScrollAccessibilityService.isConnected()) {
+                setStatus("Command ignored · accessibility disconnected")
+                return true
+            }
+            when (simpleAction) {
+                "down" -> ScrollAccessibilityService.scrollDown()
+                "up" -> ScrollAccessibilityService.scrollUp()
+                "left" -> ScrollAccessibilityService.swipeLeft()
+                "right" -> ScrollAccessibilityService.swipeRight()
+                "tap", "play_tap", "pause_tap", "stop_tap", "start_tap" -> ScrollAccessibilityService.tapCenter()
+                "back" -> {
+                    if (ScrollAccessibilityService.goBack()) setStatus("Went back one step")
+                    else setStatus("Back action failed · accessibility disconnected")
+                    return true
+                }
+            }
+            setStatus(when (simpleAction) {
+                "tap", "play_tap", "pause_tap", "stop_tap", "start_tap" -> "Listening · tapped center"
+                "left", "right" -> "Listening · swiped $simpleAction"
+                else -> "Listening · scrolled $simpleAction"
+            })
             return true
         }
 
-        return try {
-            startActivity(app.launchIntent())
-            Log.i(TAG, "Recognized app launch command: ${app.displayName} (${app.packageName})")
-            setStatus("Requested open · ${app.displayName}")
-            true
-        } catch (error: RuntimeException) {
-            // Android can block activity launches while the voice service is in the background.
-            Log.w(TAG, "Android blocked app launch for ${app.displayName}", error)
-            setStatus("Android blocked opening ${app.displayName}")
-            true
-        }
-    }
-
-    private fun commandFrom(phrase: String): String? {
-        val words = phrase.lowercase(Locale.ROOT).split(Regex("[^\\p{L}]+"))
-        return commandForWord(words.lastOrNull { it in COMMAND_WORDS })
-    }
-
-    private fun commandForWord(word: String?): String? = when (word) {
-            "down", "next" -> "down"
-            "up", "previous" -> "up"
-            "tap" -> "tap"
-            else -> null
-    }
-
-    private fun commandConfidence(result: JSONObject, command: String): Int? {
-        val recognizedWords = result.optJSONArray("result") ?: return null
-        for (index in recognizedWords.length() - 1 downTo 0) {
-            val item = recognizedWords.optJSONObject(index) ?: continue
-            val word = item.optString("word")
-            if (commandForWord(word) == command) {
-                val confidence = item.optDouble("conf", Double.NaN)
-                if (confidence.isFinite()) return (confidence * 100).toInt().coerceIn(0, 100)
+        when (normalized) {
+            "mute" -> {
+                if (!requireCommandEnabled(EyeScrollSettings.COMMAND_MUTE)) return true
+                val audio = getSystemService(AudioManager::class.java)
+                audio.setStreamVolume(AudioManager.STREAM_RING, 0, AudioManager.FLAG_SHOW_UI)
+                setStatus("Phone ringer muted")
+                return true
+            }
+            "volume up", "volume down" -> {
+                val setting = if (normalized == "volume up") EyeScrollSettings.COMMAND_VOLUME_UP else EyeScrollSettings.COMMAND_VOLUME_DOWN
+                if (!requireCommandEnabled(setting)) return true
+                val direction = if (normalized == "volume up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+                getSystemService(AudioManager::class.java)
+                    .adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+                setStatus(if (direction == AudioManager.ADJUST_RAISE) "Media volume increased" else "Media volume decreased")
+                return true
+            }
+            "close all" -> {
+                if (!requireCommandEnabled(EyeScrollSettings.COMMAND_CLOSE_ALL)) return true
+                if (ScrollAccessibilityService.goHome()) {
+                    setStatus("Went Home · Android keeps background apps running")
+                } else {
+                    setStatus("Could not return Home · accessibility disconnected")
+                }
+                return true
             }
         }
-        return null
+
+        if (normalized.startsWith("close ")) {
+            val requestedName = normalized.removePrefix("close ").trim()
+            val app = appsBySpokenName[requestedName]
+            if (app == null) return false
+            if (!requireCommandEnabled(EyeScrollSettings.COMMAND_CLOSE_APP)) return true
+            if (!ScrollAccessibilityService.isConnected()) {
+                setStatus("Command ignored · accessibility disconnected")
+                return true
+            }
+            if (ScrollAccessibilityService.closeAppWithBack(app.packageName)) {
+                setStatus("Sent Back to ${app.displayName} · Android may keep it in Recents")
+            } else {
+                setStatus("${app.displayName} is not the current app, or Android rejected Back")
+            }
+            return true
+        }
+
+        if (normalized.startsWith("open ")) {
+            val requestedName = normalized.removePrefix("open ").trim()
+            val app = appsBySpokenName[requestedName]
+            if (app == null) return false
+            if (!requireCommandEnabled(EyeScrollSettings.COMMAND_OPEN_APP)) return true
+            return try {
+                startActivity(app.launchIntent())
+                setStatus("Requested open · ${app.displayName}")
+                true
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Android blocked app launch for ${app.displayName}", error)
+                setStatus("Android blocked opening ${app.displayName}")
+                true
+            }
+        }
+        return false
+    }
+
+    private fun requireCommandEnabled(command: String): Boolean {
+        if (EyeScrollSettings.isCommandEnabled(this, command)) return true
+        setStatus("That command is disabled in EyeScroll settings")
+        return false
+    }
+
+    private fun agentDisplayName(): String = agentName.split(' ').joinToString(" ") { word ->
+        word.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+    }
+
+    private fun processNaturalLanguageCommand(command: String, sequence: Long) {
+        setStatus("Planning command with your configured LLM")
+        commandExecutor.execute {
+            if (commandSequence.get() != sequence || !commandModeEnabled || stopping) return@execute
+            try {
+                val config = EyeScrollSettings.llmConfig(this)
+                val screen = ScrollAccessibilityService.snapshotVisibleUi()
+                val installedApps = appsBySpokenName.values.map { it.displayName }.distinct()
+                val agent = LlmCommandAgent(config)
+                val plan = agent.plan(command, screen.packageName, screen.labels, installedApps)
+                if (!commandModeEnabled || stopping || commandSequence.get() != sequence || !EyeScrollSettings.isLlmEnabled(this)) return@execute
+                setStatus("Checking the command plan for safety")
+                val review = agent.review(command, plan)
+                if (commandSequence.get() != sequence || !EyeScrollSettings.isLlmEnabled(this)) return@execute
+                if (!review.safe) {
+                    setStatus("Command blocked by safety review · ${review.reason.take(100)}")
+                    return@execute
+                }
+                setStatus("Approved · ${plan.summary.take(100)}")
+                for ((index, action) in plan.actions.withIndex()) {
+                    if (!commandModeEnabled || stopping || commandSequence.get() != sequence || !EyeScrollSettings.isLlmEnabled(this)) break
+                    if (!executePlannedAction(action)) {
+                        setStatus("Stopped · an action was disabled, unavailable, or no longer visible")
+                        return@execute
+                    }
+                    if (index < plan.actions.lastIndex) Thread.sleep(ACTION_DELAY_MS)
+                }
+                if (commandModeEnabled && !stopping) setStatus("Complex command finished")
+            } catch (error: Exception) {
+                Log.w(TAG, "Complex command failed", error)
+                if (!stopping) setStatus("Complex command failed · check LLM settings and connection")
+            }
+        }
+    }
+
+    private fun executePlannedAction(action: LlmCommandAgent.Action): Boolean {
+        val commandKey = when (action.type) {
+            "open_app" -> EyeScrollSettings.COMMAND_OPEN_APP
+            "tap_text" -> EyeScrollSettings.COMMAND_SCREEN_INTERACTION
+            "tap_center" -> EyeScrollSettings.COMMAND_TAP
+            "back" -> EyeScrollSettings.COMMAND_BACK
+            "scroll_up" -> EyeScrollSettings.COMMAND_SCROLL_UP
+            "scroll_down" -> EyeScrollSettings.COMMAND_SCROLL_DOWN
+            "swipe_left" -> EyeScrollSettings.COMMAND_SWIPE_LEFT
+            "swipe_right" -> EyeScrollSettings.COMMAND_SWIPE_RIGHT
+            else -> return false
+        }
+        if (!EyeScrollSettings.isCommandEnabled(this, commandKey)) return false
+        return when (action.type) {
+            "open_app" -> {
+                val app = appsBySpokenName[LaunchableAppCatalog.normalize(action.value)] ?: return false
+                startActivity(app.launchIntent())
+                true
+            }
+            "tap_text" -> EyeScrollSettings.isCommandEnabled(this, EyeScrollSettings.COMMAND_TAP) &&
+                ScrollAccessibilityService.tapVisibleText(action.value)
+            "tap_center" -> {
+                ScrollAccessibilityService.tapCenter()
+                true
+            }
+            "back" -> ScrollAccessibilityService.goBack()
+            "scroll_up" -> { ScrollAccessibilityService.scrollUp(); true }
+            "scroll_down" -> { ScrollAccessibilityService.scrollDown(); true }
+            "swipe_left" -> { ScrollAccessibilityService.swipeLeft(); true }
+            "swipe_right" -> { ScrollAccessibilityService.swipeRight(); true }
+            else -> false
+        }
     }
 
     private fun fail(message: String, error: Exception) {
@@ -281,6 +451,22 @@ class VoiceScrollService : Service() {
         }
     }
 
+    private fun createModeIndicatorChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(
+                    MODE_INDICATOR_CHANNEL_ID,
+                    "Voice mode indicators",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Brief pop-up when the assistant starts or pauses listening"
+                    enableVibration(true)
+                    vibrationPattern = longArrayOf(0, 70)
+                }
+            )
+        }
+    }
+
     private fun notification(): Notification {
         val stopIntent = Intent(this, VoiceScrollService::class.java).setAction(ACTION_STOP)
         val stopPendingIntent = PendingIntent.getService(
@@ -303,8 +489,10 @@ class VoiceScrollService : Service() {
     override fun onDestroy() {
         stopping = true
         setupInProgress = false
+        commandModeEnabled = false
         currentStatus = "Voice scrolling stopped"
         setupExecutor.shutdownNow()
+        commandExecutor.shutdownNow()
         speechService?.stop()
         speechService?.shutdown()
         speechService = null
@@ -320,13 +508,16 @@ class VoiceScrollService : Service() {
     companion object {
         private const val TAG = "EyeScrollVoice"
         private const val CHANNEL_ID = "voice_scroll"
+        private const val MODE_INDICATOR_CHANNEL_ID = "voice_mode_indicator"
         private const val NOTIFICATION_ID = 20
         private const val ERROR_NOTIFICATION_ID = 21
+        private const val MODE_INDICATOR_NOTIFICATION_ID = 22
+        private const val MODE_INDICATOR_DURATION_MS = 2_800L
         private const val ACTION_STOP = "com.eyescroll.action.STOP_VOICE_SCROLL"
         private const val SAMPLE_RATE_HZ = 16_000f
-        private const val WAKE_PHRASE = "hey bobby"
-        private const val STOP_PHRASE = "bye bobby"
-        private val COMMAND_WORDS = setOf("up", "down", "next", "previous", "tap")
+        private const val ACTION_DELAY_MS = 800L
+        private const val RECOGNITION_DEDUPE_MS = 1_200L
+
 
         @Volatile var currentStatus: String = "Voice scrolling stopped"
             private set

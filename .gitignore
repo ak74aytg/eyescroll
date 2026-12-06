@@ -1,6 +1,7 @@
 .gradle/
 **/build/
 local.properties
+.env
 *.iml
 .idea/
 .DS_Store
