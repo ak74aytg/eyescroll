@@ -1,6 +1,6 @@
 # EyeScroll
 
-EyeScroll is an Android app that sends screen gestures and system actions through spoken commands. Set an assistant name in Settings, then say **“hey [name]”** to activate commands and **“bye [name]”** to pause. Direct gesture, audio, and app navigation commands run locally using Vosk. Optional LLM mode can work through complex requests using the live accessibility tree, with each action reviewed before execution.
+EyeScroll is an Android app that sends screen gestures and system actions through spoken commands. Set an assistant name in Settings, then say **“hey [name]”** to activate commands and **“bye [name]”** to pause. Direct gesture, audio, and app navigation commands run locally using Sherpa-ONNX. Optional LLM mode can work through complex requests using the live accessibility tree, with each action reviewed before execution.
 
 ## Build
 
@@ -17,13 +17,13 @@ EyeScroll is an Android app that sends screen gestures and system actions throug
 
 The ongoing notification reports model download progress, listening state, recognized commands, and unrecognized phrases. The Android microphone privacy indicator should stay on for the entire voice session, then disappear when voice scrolling is stopped.
 
-The microphone remains active while voice scrolling is running so EyeScroll can hear your customized wake and pause phrases. Vosk processes audio locally; the app does not record or send audio. While command mode is paused, other recognized phrases are ignored. A brief high-priority notification appears when the assistant starts or pauses listening; Android notification permission must be allowed for the pop-up to show over other apps.
+The microphone remains active while voice scrolling is running so EyeScroll can hear your customized wake and pause phrases. Sherpa-ONNX processes audio locally; the app does not record or send audio. On first use, the app downloads about 73 MB of English model files from Hugging Face, then recognizes speech offline. While command mode is paused, other recognized phrases are ignored. A brief high-priority notification appears when the assistant starts or pauses listening; Android notification permission must be allowed for the pop-up to show over other apps.
 
 ## Implementation
 
-- `VoiceScrollService` owns one foreground microphone session, streams audio into Vosk, and dispatches locally enabled commands or optional LLM-reviewed actions.
-- `LaunchableAppCatalog` builds the constrained local Vosk grammar and resolves unique installed launcher names. Open-vocabulary Vosk is used only while optional LLM mode is enabled.
-- `VoiceModelInstaller` downloads and safely extracts the small English Vosk model to app-private storage on first use.
+- `VoiceScrollService` owns one foreground microphone session, streams audio into Sherpa-ONNX, and dispatches locally enabled commands or optional LLM-reviewed actions.
+- `LaunchableAppCatalog` resolves unique installed launcher names for local voice commands and LLM actions.
+- `VoiceModelInstaller` downloads the English Sherpa-ONNX streaming model files to app-private storage on first use.
 - `PrivacyPolicyActivity` presents the in-app privacy policy.
 - `EyeScrollSettings` persists command switches, assistant name, provider endpoint/model, and an Android Keystore-encrypted API key.
 - `LlmCommandAgent` plans one action from each fresh accessibility tree and sends each proposed action through a separate safety-review call.
@@ -33,7 +33,7 @@ The microphone remains active while voice scrolling is running so EyeScroll can 
 
 ## Known limits
 
-- The small English model needs about 40 MB of network download and storage, and about 300 MB of memory while loaded.
+- The Sherpa-ONNX English streaming model needs about 73 MB of network download and storage. Runtime memory and recognition quality should be checked on the physical phone.
 - Spoken commands are currently English (`en-US`).
 - The microphone foreground service may still use battery during continuous listening, though it avoids continuous camera and face-model processing.
 - Some apps may ignore accessibility swipes or interpret them differently.
@@ -41,5 +41,5 @@ The microphone remains active while voice scrolling is running so EyeScroll can 
 - Android may block an app launch requested while EyeScroll is in the background; the voice notification reports this when detected. The installed-app name list is refreshed each time voice mode starts.
 - LLM tasks stop after 30 actions. Apps can omit, flatten, or obscure accessibility nodes, so EyeScroll may be unable to understand or operate some screens. Protected Android surfaces may block access, and the agent can only use actions exposed by Android Accessibility and this app.
 - LLM support is optional and disabled by default. Commands EyeScroll already understands stay on-device. When enabled for a complex task, the request and compact structured accessibility tree (visible labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider for each planning step. Each proposed action and target context is sent separately for review; text needed for a form the user explicitly asks to fill may also be sent. Microphone audio and screenshots are never sent. The API key is stored encrypted with Android Keystore.
-- Physical-device behavior still needs verification after building the streaming Vosk version, including first-run model download, repeated commands, mic-indicator continuity, stopping, and battery use.
+- Physical-device behavior still needs verification after building the Sherpa-ONNX version, including first-run model download, recognition quality (especially names such as “Rahul”), repeated commands, mic-indicator continuity, stopping, and battery use.
 - Before a Play Store submission, choose a permanent package ID, host the privacy policy, finish Play Console declarations, and generate the required listing assets. See `PLAY_STORE_RELEASE.md`.

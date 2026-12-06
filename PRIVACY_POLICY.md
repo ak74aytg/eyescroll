@@ -6,7 +6,7 @@ EyeScroll provides hands-free screen gestures, app navigation, and audio control
 
 ## Microphone and speech recognition
 
-When voice scrolling is active, EyeScroll captures microphone audio and processes it on the device using Vosk. Say “hey [agent name]” to activate commands and “bye [agent name]” to pause them. While paused, other recognized phrases are ignored; the microphone remains active to detect the wake phrase. Audio is not recorded to a file or sent to a speech-recognition server. Voice commands are processed locally. The most recent status may appear in EyeScroll's ongoing notification.
+When voice scrolling is active, EyeScroll captures microphone audio and processes it on the device using Sherpa-ONNX. Say “hey [agent name]” to activate commands and “bye [agent name]” to pause them. While paused, other recognized phrases are ignored; the microphone remains active to detect the wake phrase. Audio is not recorded to a file or sent to a speech-recognition server. Voice commands are processed locally. The most recent status may appear in EyeScroll's ongoing notification.
 
 ## Voice model download
 

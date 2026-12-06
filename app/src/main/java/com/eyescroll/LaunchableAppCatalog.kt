@@ -2,10 +2,9 @@ package com.eyescroll
 
 import android.content.Intent
 import android.content.pm.PackageManager
-import org.json.JSONArray
 import java.util.Locale
 
-/** Provides the installed launcher names that can be included in Vosk's command grammar. */
+/** Resolves installed launcher names for local voice commands and LLM actions. */
 internal class LaunchableAppCatalog private constructor(
     val appsBySpokenName: Map<String, LaunchableApp>
 ) {
@@ -19,33 +18,6 @@ internal class LaunchableAppCatalog private constructor(
             .addCategory(Intent.CATEGORY_LAUNCHER)
             .setClassName(packageName, activityName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-
-    fun grammar(agentName: String): String {
-        val commands = mutableListOf(
-            "up", "down", "left", "right", "swipe left", "swipe right",
-            "tap", "tap center", "tap the center of the screen", "tap the middle of the screen",
-            "play", "pause", "stop", "start", "back", "mute", "volume up", "volume down", "close all",
-            "next", "previous", "next reel", "next video", "previous reel", "previous video",
-            "scroll up", "scroll down", "go up", "go down", "go to next reel", "go to next video",
-            "go to previous reel", "go to previous video", "scroll to next reel", "scroll to previous reel",
-            "scroll down a bit", "scroll down a little", "scroll up a bit", "scroll up a little"
-        )
-        appsBySpokenName.keys.forEach {
-            commands.add("open $it")
-            commands.add("close $it")
-        }
-
-        val normalizedAgentName = normalize(agentName)
-        val wakePhrase = "hey $normalizedAgentName"
-        val pausePhrase = "bye $normalizedAgentName"
-        return JSONArray().apply {
-            commands.forEach { put(it) }
-            put(wakePhrase)
-            put(pausePhrase)
-            commands.forEach { put("$wakePhrase $it") }
-            put("[unk]")
-        }.toString()
     }
 
     companion object {

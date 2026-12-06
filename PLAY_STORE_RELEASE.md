@@ -9,7 +9,7 @@ This project is prepared for a future Play Console submission, but it is not rea
 - Includes a privacy policy screen and a matching draft policy at `PRIVACY_POLICY.md`.
 - Adds an adaptive launcher icon, a 512×512 Play listing icon at `store-assets/eyescroll-icon-512.png`, and a release version (`versionCode` 2, `versionName` 1.1.0).
 - Includes a draft Play listing description and Accessibility API explanation at `STORE_LISTING_DRAFT.md`.
-- Vosk transcribes audio locally. Optional LLM mode is disabled by default; direct commands EyeScroll understands stay on-device. For complex tasks, the spoken request and a structured accessibility tree (labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider step by step. Each proposed action and its target context is also sent for review; explicitly requested form-entry text may be sent. No audio or screenshots are sent.
+- Sherpa-ONNX transcribes audio locally. Optional LLM mode is disabled by default; direct commands EyeScroll understands stay on-device. For complex tasks, the spoken request and a structured accessibility tree (labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider step by step. Each proposed action and its target context is also sent for review; explicitly requested form-entry text may be sent. No audio or screenshots are sent.
 
 ## Required before submission
 

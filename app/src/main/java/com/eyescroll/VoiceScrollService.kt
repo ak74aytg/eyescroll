@@ -7,7 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioManager
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -15,17 +18,20 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.io.File
 import org.json.JSONArray
-import org.json.JSONObject
-import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
-/** Streams microphone audio into local Vosk recognition for the lifetime of voice mode. */
+/** Streams microphone audio into local Sherpa-ONNX recognition for the lifetime of voice mode. */
 class VoiceScrollService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val setupExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -34,9 +40,11 @@ class VoiceScrollService : Service() {
 
     @Volatile private var stopping = false
     private var setupInProgress = false
-    private var model: Model? = null
-    private var recognizer: Recognizer? = null
-    private var speechService: SpeechService? = null
+    private var recognizer: OnlineRecognizer? = null
+    @Volatile private var audioRecord: AudioRecord? = null
+    @Volatile private var recordingThread: Thread? = null
+    @Volatile private var isRecording = false
+    private var recognizerReleased = false
     private var appsBySpokenName: Map<String, LaunchableAppCatalog.LaunchableApp> = emptyMap()
     private var agentName = "bobby"
     @Volatile private var commandModeEnabled = false
@@ -58,7 +66,7 @@ class VoiceScrollService : Service() {
 
         stopping = false
         startAsForeground()
-        if (!setupInProgress && speechService == null) {
+        if (!setupInProgress && recognizer == null) {
             setupInProgress = true
             setStatus("Preparing offline voice recognition")
             prepareRecognition()
@@ -68,9 +76,7 @@ class VoiceScrollService : Service() {
 
     private fun prepareRecognition() {
         setupExecutor.execute {
-            var loadedModel: Model? = null
-            var loadedRecognizer: Recognizer? = null
-            var loadedSpeechService: SpeechService? = null
+            var loadedRecognizer: OnlineRecognizer? = null
             try {
                 val directory = VoiceModelInstaller.prepare(applicationContext) { percent ->
                     mainHandler.post {
@@ -82,46 +88,46 @@ class VoiceScrollService : Service() {
                 if (stopping) return@execute
 
                 val appCatalog = LaunchableAppCatalog.load(packageManager, packageName)
-                val createdModel = Model(directory.absolutePath)
-                loadedModel = createdModel
-                val createdRecognizer = if (EyeScrollSettings.isLlmEnabled(this)) {
-                    Recognizer(createdModel, SAMPLE_RATE_HZ)
-                } else {
-                    Recognizer(createdModel, SAMPLE_RATE_HZ, appCatalog.grammar(agentName))
-                }
-                createdRecognizer.setWords(true)
+                val modelConfig = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = File(directory, ENCODER_FILE).absolutePath,
+                        decoder = File(directory, DECODER_FILE).absolutePath,
+                        joiner = File(directory, JOINER_FILE).absolutePath,
+                    ),
+                    tokens = File(directory, TOKENS_FILE).absolutePath,
+                    numThreads = 2,
+                    modelType = "zipformer2",
+                )
+                val config = OnlineRecognizerConfig(
+                    featConfig = FeatureConfig(sampleRate = SAMPLE_RATE_HZ, featureDim = 80),
+                    modelConfig = modelConfig,
+                    endpointConfig = EndpointConfig(
+                        rule1 = EndpointRule(false, 2.4f, 0.0f),
+                        rule2 = EndpointRule(true, 1.4f, 0.0f),
+                        rule3 = EndpointRule(false, 0.0f, 20.0f),
+                    ),
+                    enableEndpoint = true,
+                )
+                val createdRecognizer = OnlineRecognizer(config = config)
                 loadedRecognizer = createdRecognizer
-                val createdSpeechService = SpeechService(createdRecognizer, SAMPLE_RATE_HZ)
-                loadedSpeechService = createdSpeechService
 
-                val readyModel = createdModel
                 val readyRecognizer = createdRecognizer
-                val readySpeechService = createdSpeechService
                 mainHandler.post {
                     if (stopping) {
-                        readySpeechService.shutdown()
-                        readyRecognizer.close()
-                        readyModel.close()
+                        readyRecognizer.release()
                         return@post
                     }
-                    model = readyModel
                     recognizer = readyRecognizer
-                    speechService = readySpeechService
+                    recognizerReleased = false
                     appsBySpokenName = appCatalog.appsBySpokenName
                     setupInProgress = false
-                    loadedSpeechService = null
                     loadedRecognizer = null
-                    loadedModel = null
 
                     setStatus("Waiting for “hey $agentName” · ready")
-                    if (!readySpeechService.startListening(recognitionListener)) {
-                        fail("Could not start microphone capture", IllegalStateException("Vosk audio stream was already active"))
-                    }
+                    startMicrophoneCapture(readyRecognizer)
                 }
             } catch (error: Exception) {
-                loadedSpeechService?.shutdown()
-                loadedRecognizer?.close()
-                loadedModel?.close()
+                loadedRecognizer?.release()
                 mainHandler.post {
                     if (!stopping) fail("Voice recognition could not start", error)
                 }
@@ -129,34 +135,81 @@ class VoiceScrollService : Service() {
         }
     }
 
-    private val recognitionListener = object : RecognitionListener {
-        override fun onPartialResult(hypothesis: String?) = Unit
-
-        override fun onResult(hypothesis: String?) {
-            handleRecognition(hypothesis)
+    private fun startMicrophoneCapture(onlineRecognizer: OnlineRecognizer) {
+        try {
+            val minBufferBytes = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE_HZ, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            )
+            if (minBufferBytes <= 0) throw IllegalStateException("Unsupported microphone audio format")
+            val recorder = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE_HZ,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBufferBytes * 2, SAMPLE_RATE_HZ * 2 / 5),
+            )
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                throw IllegalStateException("Android could not initialize microphone capture")
+            }
+            recorder.startRecording()
+            audioRecord = recorder
+            isRecording = true
+            recordingThread = Thread({ processAudio(recorder, onlineRecognizer) }, "EyeScroll-SherpaAudio").apply {
+                isDaemon = true
+                start()
+            }
+            setStatus("Waiting for “hey $agentName” · ready")
+        } catch (error: Exception) {
+            fail("Could not start microphone capture", error)
         }
-
-        override fun onFinalResult(hypothesis: String?) {
-            handleRecognition(hypothesis)
-        }
-
-        override fun onError(exception: Exception?) {
-            Log.e(TAG, "Continuous microphone recognition failed", exception)
-            if (!stopping) fail("Microphone capture stopped", exception ?: IllegalStateException("Unknown audio error"))
-        }
-
-        override fun onTimeout() = Unit
     }
 
-    private fun handleRecognition(json: String?) {
-        if (stopping || json.isNullOrBlank()) return
-        val result = try {
-            JSONObject(json)
+    private fun processAudio(recorder: AudioRecord, onlineRecognizer: OnlineRecognizer) {
+        val stream = try {
+            onlineRecognizer.createStream()
         } catch (error: Exception) {
-            Log.w(TAG, "Ignoring malformed Vosk result", error)
+            if (!stopping && isRecording) mainHandler.post { if (!stopping) fail("Could not start speech decoder", error) }
             return
         }
-        val phrase = result.optString("text")
+        val audioBuffer = ShortArray(AUDIO_CHUNK_SAMPLES)
+        try {
+            while (isRecording && !stopping) {
+                val count = recorder.read(audioBuffer, 0, audioBuffer.size)
+                if (count < 0) throw IllegalStateException("Microphone read failed with code $count")
+                if (count == 0) continue
+                val samples = FloatArray(count) { audioBuffer[it] / 32768.0f }
+                stream.acceptWaveform(samples, sampleRate = SAMPLE_RATE_HZ)
+                while (onlineRecognizer.isReady(stream)) onlineRecognizer.decode(stream)
+                if (onlineRecognizer.isEndpoint(stream)) {
+                    val phrase = onlineRecognizer.getResult(stream).text
+                    onlineRecognizer.reset(stream)
+                    if (phrase.isNotBlank()) {
+                        Log.i(TAG, "Sherpa transcript: $phrase")
+                        mainHandler.post { handleRecognition(phrase) }
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            if (!stopping && isRecording) {
+                Log.e(TAG, "Sherpa streaming microphone recognition failed", error)
+                mainHandler.post { if (!stopping) fail("Microphone capture stopped", error) }
+            }
+        } finally {
+            stream.release()
+            if (stopping) releaseRecognizer(onlineRecognizer)
+        }
+    }
+
+    @Synchronized
+    private fun releaseRecognizer(onlineRecognizer: OnlineRecognizer) {
+        if (recognizerReleased) return
+        recognizerReleased = true
+        onlineRecognizer.release()
+    }
+
+    private fun handleRecognition(phrase: String?) {
+        if (stopping || phrase.isNullOrBlank()) return
         val normalizedPhrase = LaunchableAppCatalog.normalize(phrase)
         if (isDuplicateRecognition(normalizedPhrase)) return
         val wakePhrase = "hey $agentName"
@@ -560,13 +613,29 @@ class VoiceScrollService : Service() {
         currentStatus = "Voice scrolling stopped"
         setupExecutor.shutdownNow()
         commandExecutor.shutdownNow()
-        speechService?.stop()
-        speechService?.shutdown()
-        speechService = null
-        recognizer?.close()
+        isRecording = false
+        val recorder = audioRecord
+        audioRecord = null
+        try {
+            if (recorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
+        } catch (error: IllegalStateException) {
+            Log.w(TAG, "Microphone was already stopped", error)
+        }
+        recorder?.release()
+        val audioThread = recordingThread
+        audioThread?.interrupt()
+        try {
+            audioThread?.join(1_500)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        recordingThread = null
+        if (audioThread?.isAlive != true) {
+            recognizer?.let { releaseRecognizer(it) }
+        } else {
+            Log.w(TAG, "Speech decoder is still shutting down; it will release itself when decoding ends")
+        }
         recognizer = null
-        model?.close()
-        model = null
         super.onDestroy()
     }
 
@@ -581,7 +650,12 @@ class VoiceScrollService : Service() {
         private const val MODE_INDICATOR_NOTIFICATION_ID = 22
         private const val MODE_INDICATOR_DURATION_MS = 2_800L
         private const val ACTION_STOP = "com.eyescroll.action.STOP_VOICE_SCROLL"
-        private const val SAMPLE_RATE_HZ = 16_000f
+        private const val SAMPLE_RATE_HZ = 16_000
+        private const val AUDIO_CHUNK_SAMPLES = 1_600
+        private const val ENCODER_FILE = "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"
+        private const val DECODER_FILE = "decoder-epoch-99-avg-1-chunk-16-left-128.onnx"
+        private const val JOINER_FILE = "joiner-epoch-99-avg-1-chunk-16-left-128.onnx"
+        private const val TOKENS_FILE = "tokens.txt"
         private const val AFTER_ACTION_DELAY_MS = 850L
         private const val MAX_AGENT_STEPS = 30
         private const val RECOGNITION_DEDUPE_MS = 1_200L
