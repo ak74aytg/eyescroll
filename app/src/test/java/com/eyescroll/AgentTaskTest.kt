@@ -256,14 +256,14 @@ class AgentTaskTest {
     }
 
     @Test fun `the same id on a new screen is a different control`() {
-        val open = """{"requirements":["Pranjay is chosen"],"summary":"Opening","action":{"type":"click_node","node_id":"0.1"}}"""
-        val choose = """{"done":true,"summary":"Chose Pranjay","action":{"type":"click_node","node_id":"0.1"}}"""
+        val open = """{"requirements":["Pranav is chosen"],"summary":"Opening","action":{"type":"click_node","node_id":"0.1"}}"""
+        val choose = """{"done":true,"summary":"Chose Pranav","action":{"type":"click_node","node_id":"0.1"}}"""
         val agent = Scripted(open, choose, """{"requirements":[{"id":1,"status":"satisfied","reason":"selected","evidence":["node:0.1"]}]}""")
-        fun sheet(chosen: Boolean) = ScreenSnapshot("com.instagram.android", 576, 1280, listOf(node, button("Pranjay", chosen)))
+        fun sheet(chosen: Boolean) = ScreenSnapshot("com.instagram.android", 576, 1280, listOf(node, button("Pranav", chosen)))
         val host = Host().apply { screens += listOf(reel(false), sheet(false), sheet(true)) }
         val outcome = runWith(agent, host)
         assertTrue(outcome.success)
-        assertEquals("Chose Pranjay", outcome.message)
+        assertEquals("Chose Pranav", outcome.message)
         assertEquals(2, host.performed.size)
     }
 
@@ -271,7 +271,7 @@ class AgentTaskTest {
         fun risky(action: Action, app: String = "com.instagram.android", vararg nodes: ScreenNode) = StepRisk.needsReview(action, ScreenSnapshot(app, 9, 9, nodes.toList()))
         val tap = Action("click_node", nodeId = "0.1")
         assertFalse(risky(tap, nodes = arrayOf(button("Like"))))
-        assertFalse(risky(tap, nodes = arrayOf(button("Pranjay"))))
+        assertFalse(risky(tap, nodes = arrayOf(button("Pranav"))))
         assertFalse(risky(Action("open_app", value = "Instagram")))
         assertFalse(risky(Action("set_text", nodeId = "0.1"), nodes = arrayOf(button("Search"))))
         assertTrue(risky(tap, nodes = arrayOf(button("Send"))))
@@ -357,15 +357,15 @@ class AgentTaskTest {
     private fun sheet(vararg nodes: ScreenNode) = ScreenSnapshot("com.instagram.android", 576, 1280, listOf(node, *nodes))
     private val searchField = button("Search", id = "0.3").copy(editable = true)
     private val openSheet = """{"summary":"Opening","action":{"type":"click_node","node_id":"0.1"},
-        "next":[{"type":"set_text","label":"Search","value":"Pranjay"},{"type":"click_node","label":"Pranjay"},{"type":"click_node","label":"Send"}]}"""
+        "next":[{"type":"set_text","label":"Search","value":"Pranav"},{"type":"click_node","label":"Pranav"},{"type":"click_node","label":"Send"}]}"""
 
     @Test fun `runs the steps it was told in advance but asks again before sending`() {
-        val send = """{"done":true,"summary":"Sent the reel to Pranjay","action":{"type":"click_node","node_id":"0.5"}}"""
+        val send = """{"done":true,"summary":"Sent the reel to Pranav","action":{"type":"click_node","node_id":"0.5"}}"""
         val agent = Scripted(
             openSheet, send, """{"safe":true,"reason":"asked for"}""",
             """{"requirements":[{"id":1,"status":"satisfied","reason":"sheet closed after Send","evidence":["step:4"]}]}"""
         )
-        val contact = button("Pranjay", id = "0.4")
+        val contact = button("Pranav", id = "0.4")
         val sendButton = button("Send", id = "0.5")
         val host = Host().apply {
             screens += listOf(reel(false), sheet(searchField), sheet(searchField, contact), sheet(searchField, contact.copy(selected = true), sendButton), reel(false))
@@ -373,26 +373,26 @@ class AgentTaskTest {
         val outcome = runWith(agent, host)
         assertTrue(outcome.message, outcome.success)
         assertEquals(listOf("0.1", "0.3", "0.4", "0.5"), host.performed.map { it.nodeId })
-        assertEquals("Pranjay", host.performed[1].value)
+        assertEquals("Pranav", host.performed[1].value)
         assertEquals("plan, plan the send, review, check", 4, agent.sent.size)
     }
 
     @Test fun `a planned step needs exactly one matching control`() {
         fun find(type: String, label: String, vararg nodes: ScreenNode) = sheet(*nodes).resolve(LlmCommandAgent.Planned(type, label))?.id
         val row = button("", id = "0.4")
-        val name = button("Pranjay", id = "0.4.0").copy(clickable = false, parentId = "0.4")
-        assertEquals("0.4", find("click_node", "pranjay", row, name))
-        assertNull(find("click_node", "Pranjay", button("Pranjay", id = "0.4"), button("Pranjay", id = "0.5")))
-        assertNull(find("click_node", "Pranjay", button("Pranjay Sharma")))
+        val name = button("Pranav", id = "0.4.0").copy(clickable = false, parentId = "0.4")
+        assertEquals("0.4", find("click_node", "pranav", row, name))
+        assertNull(find("click_node", "Pranav", button("Pranav", id = "0.4"), button("Pranav", id = "0.5")))
+        assertNull(find("click_node", "Pranav", button("Pranav Sharma")))
         assertEquals("0.3", find("set_text", "Search", searchField))
         assertNull("never types into some other field", find("set_text", "Search", searchField.copy(label = "Write a message")))
         assertNull(find("drag_node", "Search", searchField))
     }
 
     @Test fun `asks again when a planned control never appears`() {
-        val agent = Scripted(openSheet, """{"done":true,"achieved":false,"summary":"I can't find Pranjay"}""")
+        val agent = Scripted(openSheet, """{"done":true,"achieved":false,"summary":"I can't find Pranav"}""")
         val host = Host().apply { screens += listOf(reel(false)) + List(12) { sheet(button("Create story")) } }
-        assertEquals("I can't find Pranjay", runWith(agent, host).message)
+        assertEquals("I can't find Pranav", runWith(agent, host).message)
         assertEquals(1, host.performed.size)
         assertEquals(2, agent.sent.size)
     }

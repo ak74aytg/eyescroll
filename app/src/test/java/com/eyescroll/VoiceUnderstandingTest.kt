@@ -132,20 +132,20 @@ class VoiceUnderstandingTest {
     @Test fun `an empty final result does not replace what was on screen`() {
         run(
             40, waking(40), Script(*Array(3) { "" to false }, *Array(40) { "send in israel to grandeur" to false }),
-            Phone(emptyList(), { "send this real to pranjay" })
+            Phone(emptyList(), { "send this real to pranav" })
         )
-        assertEquals("request:[send this real to pranjay, send in israel to grandeur]", events.last())
+        assertEquals("request:[send this real to pranav, send in israel to grandeur]", events.last())
     }
 
     @Test fun `the better transcriber hears the whole request even when Vosk finds its first word late`() {
-        val phone = Phone(emptyList(), { if (it > 20) "send this reel to pranjay" else "" })
+        val phone = Phone(emptyList(), { if (it > 20) "send this reel to pranav" else "" })
         run(60, waking(60), Script(*Array(30) { "" to false }, *Array(30) { "israel to" to false }), phone)
-        assertEquals("interim:send this reel to pranjay", events[1])
-        assertEquals("request:[send this reel to pranjay, israel to]", events.last())
+        assertEquals("interim:send this reel to pranav", events[1])
+        assertEquals("request:[send this reel to pranav, israel to]", events.last())
     }
 
     @Test fun `a request with a pause in it is joined`() {
-        val phones = ArrayDeque(listOf(Phone(emptyList(), { "send this reel" }, endsAt = 10), Phone(listOf("to Pranjay"), { "to pran" })))
+        val phones = ArrayDeque(listOf(Phone(emptyList(), { "send this reel" }, endsAt = 10), Phone(listOf("to Pranav"), { "to pran" })))
         val open = Script(*Array(12) { "send this reel" to false }, *Array(40) { "send this reel to branch" to false })
         val assembler = UtteranceAssembler(waking(60), { open }, { phones.removeFirstOrNull() }, matcher, object : UtteranceAssembler.Listener {
             override fun onConstrained(text: String) = Unit
@@ -158,19 +158,19 @@ class VoiceUnderstandingTest {
         })
         assembler.dictationAllowed = true
         repeat(60) { assembler.feed(ShortArray(1600), 1600) }
-        assertEquals(listOf("send this reel to pranjay"), events)
+        assertEquals(listOf("send this reel to pranav"), events)
     }
 
     @Test fun `ranks the readings of real failed requests`() {
         fun best(finals: List<String>, live: String, vosk: String) = CommandMatcher.rank(finals, live, vosk).first()
         assertEquals("send the still to pra", best(emptyList(), "send the still to pra", "send a shield to kinda"))
         assertEquals("spend this rel tu pra", best(emptyList(), "spend this rel tu pra", "standard israel to grandeur"))
-        assertEquals("send this reel to pranjay", best(listOf("send this reel to pranjay"), "spend this rel tu pra", "standard israel to grandeur"))
-        assertEquals("send this reel to pranjay", best(listOf("send this reel to pranjay"), "send this", ""))
+        assertEquals("send this reel to pranav", best(listOf("send this reel to pranav"), "spend this rel tu pra", "standard israel to grandeur"))
+        assertEquals("send this reel to pranav", best(listOf("send this reel to pranav"), "send this", ""))
         // Results that lost the end or became something else.
-        assertEquals("send this real to pranjay", best(listOf("send this"), "send this real to pranjay", ""))
-        assertEquals("send this real to pranjay", best(listOf("standard israel to grandeur"), "send this real to pranjay", ""))
-        assertEquals("send this real to pranjay", best(listOf("send in israel to grandeur"), "send this real to pranjay", ""))
+        assertEquals("send this real to pranav", best(listOf("send this"), "send this real to pranav", ""))
+        assertEquals("send this real to pranav", best(listOf("standard israel to grandeur"), "send this real to pranav", ""))
+        assertEquals("send this real to pranav", best(listOf("send in israel to grandeur"), "send this real to pranav", ""))
         assertEquals("send a failed to canada", best(emptyList(), "", "send a failed to canada"))
     }
 

@@ -52,9 +52,9 @@ Taken from NOCA: a plan of outcomes, requirements fixed by the request, a ledger
 
 ## Misheard sentences and slow requests (30 December 2026)
 
-Reported with a 70 second screen recording of six attempts at “send this reel to pranjay”, and screenshots of “like this reel” taking 11 AI calls and about two minutes without liking it.
+Reported with a 70 second screen recording of six attempts at “send this reel to pranav” (name changed), and screenshots of “like this reel” taking 11 AI calls and about two minutes without liking it.
 
-- In three of six attempts the phone's recognizer had a better sentence on screen (“send this real to pranjay”), its final result came back empty, and the app submitted Vosk's guess (“send in israel to grandeur”).
+- In three of six attempts the phone's recognizer had a better sentence on screen (“send this real to pranav”), its final result came back empty, and the app submitted Vosk's guess (“send in israel to grandeur”).
 - The phone's recognizer was opened only at Vosk's first word, with the last 1.5 seconds of audio. Vosk's first word came up to 3 seconds late, so the start or all of the sentence was lost.
 - Three recognizer errors in a row switched it off until voice mode was restarted. It now rests for a minute.
 - The planner answered “done” together with the tap still to do. The tap was dropped, the final check failed, and the agent then tapped Like four times, which may have switched it on and off. Every tap also cost a review call.

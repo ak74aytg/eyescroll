@@ -27,23 +27,23 @@ class OnDeviceTranscriberTest {
 
     @Test fun `keeps the live text when the final result is empty`() {
         val session = start()
-        recognizer.triggerOnPartialResults(texts("send this real to pranjay"))
+        recognizer.triggerOnPartialResults(texts("send this real to pranav"))
         recognizer.triggerOnResults(texts(""))
         main.idle()
         assertTrue(session.ended)
         var result: List<String>? = null
         session.finish { result = it }
         main.idle()
-        assertEquals(listOf("send this real to pranjay"), result)
+        assertEquals(listOf("send this real to pranav"), result)
         assertTrue(session.log.any { "final:" in it })
     }
 
     @Test fun `a final result that lost words does not replace the live text`() {
         val session = start()
-        recognizer.triggerOnPartialResults(texts("send this real to pranjay"))
+        recognizer.triggerOnPartialResults(texts("send this real to pranav"))
         recognizer.triggerOnResults(texts("send this"))
         main.idle()
-        assertEquals("send this real to pranjay", session.partial)
+        assertEquals("send this real to pranav", session.partial)
     }
 
     @Test fun `uses the live text when the final result is late`() {
