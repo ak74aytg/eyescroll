@@ -62,6 +62,7 @@ internal object EyeScrollSettings {
 
     enum class Option(val label: String, val detail: String, val default: Boolean) {
         FLOATING_BOX("Floating voice box", "Shows what I hear, over any app, after the wake phrase.", true),
+        HEADSET_MICROPHONE("Listen through Bluetooth headphones", "Hears you away from the phone. While I listen, music plays at phone-call quality.", true),
         PHONE_RECOGNIZER("Use this phone's recognizer", "Android 13+. Offline and more accurate for full sentences.", true),
         QUIET_MEDIA("Pause media while I listen", "Keeps music and videos from drowning out your request.", true),
         CHECK_RESULT("Double-check results", "Before saying “done”, compares the final screen with what you asked. One more AI call per request.", true),

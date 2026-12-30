@@ -149,7 +149,7 @@ class MainActivity : ComponentActivity() {
                         onOpenPrivacy = { startActivity(Intent(this@MainActivity, PrivacyPolicyActivity::class.java)) }
                     ) else SettingsScreen(
                         agentName, llmEnabled, testing, onNameSaved = ::refresh,
-                        actions = SettingsActions(VoiceScrollService::applySettings, ::changeLlm, ::testConnection, ::copyGrantCommand, ::say)
+                        actions = SettingsActions(VoiceScrollService::applySettings, VoiceScrollService::applyHeadsetOption, ::changeLlm, ::testConnection, ::copyGrantCommand, ::say)
                     )
                 }
             }

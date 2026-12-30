@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
@@ -49,6 +50,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
     @Volatile private var appsBySpokenName: Map<String, LaunchableAppCatalog.LaunchableApp> = emptyMap()
     private lateinit var matcher: CommandMatcher
     private lateinit var replies: SpokenReplies
+    private lateinit var headset: HeadsetMicrophone
     private var agentName = "bobby"
     @Volatile private var commandModeEnabled = false
     @Volatile private var dictating = false
@@ -67,6 +69,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         agentName = LaunchableAppCatalog.normalize(EyeScrollSettings.agentName(this))
         matcher = CommandMatcher(agentName, emptyList())
         replies = SpokenReplies(this) { speaking -> engine?.muted = speaking }
+        headset = HeadsetMicrophone(this) { engine?.preferredInput = it }
         createNotificationChannel()
         createModeIndicatorChannel()
         instance = this
@@ -140,9 +143,10 @@ class VoiceScrollService : Service(), Assistant.Controls {
                     assembler = createdAssembler
                     appsBySpokenName = catalog.appsBySpokenName
                     setupInProgress = false
-                    engine = VoiceEngine(createdAssembler, Assistant::setLevel) { error ->
+                    engine = VoiceEngine(createdAssembler, Assistant::setLevel, ::onMicrophoneChanged) { error ->
                         mainHandler.post { if (!stopping) fail("Microphone capture stopped", error) }
                     }.also { it.start() }
+                    applyHeadsetChoice()
                     if (reloadWanted) {
                         reloadWanted = false
                         reload()
@@ -183,7 +187,21 @@ class VoiceScrollService : Service(), Assistant.Controls {
         prepareRecognition()
     }
 
+    private fun applyHeadsetChoice() {
+        if (engine == null) return
+        if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.HEADSET_MICROPHONE)) headset.start() else headset.stop()
+    }
+
+    private fun onMicrophoneChanged(device: AudioDeviceInfo?) {
+        if (stopping || engine == null) return
+        headset.onRouted(device)
+        val name = device?.takeIf(HeadsetMicrophone::isBluetooth)?.productName?.toString()?.ifBlank { "Bluetooth headphones" }
+        Assistant.update { it.copy(headset = name.orEmpty()) }
+    }
+
     private fun releaseRecognition() {
+        headset.stop()
+        Assistant.update { it.copy(headset = "") }
         engine?.stop()
         engine = null
         assembler = null
@@ -856,6 +874,9 @@ class VoiceScrollService : Service(), Assistant.Controls {
 
         /** Call from the main thread after changing the name, voice model, or LLM mode. Does nothing when stopped. */
         fun applySettings() { instance?.reload() }
+
+        /** Call from the main thread after changing the headset option. */
+        fun applyHeadsetOption() { instance?.applyHeadsetChoice() }
     }
 
     private var currentStatus = "Starting"

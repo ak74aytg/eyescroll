@@ -83,7 +83,7 @@ class ScreensTest {
         draw("home-reconnecting", dark = true) { Home(State(), Setup(true, false, true, true, true, reconnecting = true)) }
         compose.onNodeWithText("Set up").assertIsNotEnabled()
     }
-    @Test fun homeSleeping() = draw("home-sleeping") { Home(State(Phase.SLEEPING)) }
+    @Test fun homeSleeping() = draw("home-sleeping") { Home(State(Phase.SLEEPING, headset = "WH-1000XM4")) }
     @Test fun homeListeningDark() = draw("home-listening-dark", dark = true) {
         Home(State(Phase.LISTENING, heard = "open instagram and like the first post"))
     }
@@ -109,7 +109,7 @@ class ScreensTest {
     @Test fun stayingConnected() {
         ShadowBuild.setManufacturer("Xiaomi")
         draw("settings-connection") {
-            Box(Modifier.verticalScroll(rememberScrollState())) { SettingsScreen("Bobby", true, false, {}, SettingsActions({}, {}, {}, {}, {})) }
+            Box(Modifier.verticalScroll(rememberScrollState())) { SettingsScreen("Bobby", true, false, {}, SettingsActions({}, {}, {}, {}, {}, {})) }
         }
         // Scrolling never finishes while the clock stands still.
         compose.mainClock.autoAdvance = true
@@ -120,7 +120,7 @@ class ScreensTest {
     }
 
     @Test fun settings() = draw("settings") {
-        Box(Modifier.padding(top = 32.dp)) { SettingsScreen("Bobby", true, false, {}, SettingsActions({}, {}, {}, {}, {})) }
+        Box(Modifier.padding(top = 32.dp)) { SettingsScreen("Bobby", true, false, {}, SettingsActions({}, {}, {}, {}, {}, {})) }
     }
 
     @Composable

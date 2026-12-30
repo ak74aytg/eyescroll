@@ -44,6 +44,7 @@ import com.eyescroll.VoiceModel
 internal class SettingsActions(
     /** Rebuild the recognizer after a change it cannot pick up live. */
     val applyVoiceSettings: () -> Unit,
+    val applyHeadsetOption: () -> Unit,
     /** Turns AI mode on or off, asking for consent first when needed. */
     val setLlmEnabled: (Boolean) -> Unit,
     val testConnection: () -> Unit,
@@ -113,6 +114,19 @@ private fun HearingPanel(actions: SettingsActions) = Panel {
             }
         }
     }
+    HeadsetToggle(actions)
+}
+
+@Composable
+private fun HeadsetToggle(actions: SettingsActions) {
+    val context = LocalContext.current
+    val option = Option.HEADSET_MICROPHONE
+    var on by remember { mutableStateOf(EyeScrollSettings.isOptionEnabled(context, option)) }
+    ToggleRow(option.label, option.detail, on) {
+        on = it
+        EyeScrollSettings.setOptionEnabled(context, option, it)
+        actions.applyHeadsetOption()
+    }
 }
 
 private val providers = listOf(
@@ -133,7 +147,7 @@ private fun AiPanel(llmEnabled: Boolean, testing: Boolean, actions: SettingsActi
     var hasKey by remember { mutableStateOf(saved.apiKey.isNotBlank()) }
 
     ToggleRow("AI mode", "Ask for anything in your own words, after the wake phrase.", llmEnabled, onChange = actions.setLlmEnabled)
-    Option.entries.forEach { option ->
+    Option.entries.filter { it != Option.HEADSET_MICROPHONE }.forEach { option ->
         var on by remember { mutableStateOf(EyeScrollSettings.isOptionEnabled(context, option)) }
         ToggleRow(option.label, option.detail, on, enabled = llmEnabled) {
             on = it

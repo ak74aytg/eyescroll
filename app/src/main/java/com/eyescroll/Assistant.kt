@@ -30,7 +30,9 @@ internal object Assistant {
         val step: Int = 0,
         /** The agent's plan for the current request. */
         val plan: List<PlanStep> = emptyList(),
-        val floating: Boolean = false
+        val floating: Boolean = false,
+        /** Name of the Bluetooth headphones whose microphone is in use, or blank for the phone's own. */
+        val headset: String = ""
     ) {
         val isBusy get() = phase == Phase.THINKING || phase == Phase.WORKING || phase == Phase.CONFIRMING
     }

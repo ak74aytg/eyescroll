@@ -32,6 +32,12 @@ Connect an OpenAI-compatible provider in Settings, then turn on **AI mode**. Say
 
 The microphone remains active while voice scrolling is running so EyeScroll can hear your wake and pause phrases. All speech recognition happens on the phone; the app does not record or send audio.
 
+## Bluetooth headphones
+
+When Bluetooth headphones with a microphone are connected, EyeScroll listens through them, and Home shows **Listening through [name]**. Until their microphone is ready, or if they refuse, the phone's microphone is used.
+
+Bluetooth headphones can't play high-quality music and use their microphone at the same time (LE Audio models are the exception), so music and videos play at phone-call quality while EyeScroll is listening. To keep full quality, turn off **Settings → How I hear you → Listen through Bluetooth headphones**.
+
 ## Accessibility keeps disconnecting
 
 Seen on Xiaomi, Redmi and POCO phones: the Accessibility switch still says “on”, but EyeScroll is not connected until you turn it off and on. When the phone closes the app, Android marks the service as crashed and reconnects it only by restarting the app. HyperOS blocks that restart unless **Autostart** is allowed.
@@ -51,6 +57,7 @@ The grant survives restarts and updates, but not uninstalling. It allows changin
 ## Implementation
 
 - `VoiceEngine` owns the microphone. `UtteranceAssembler` routes that one stream: a Vosk decoder constrained to known commands always listens, and open dictation runs only after the wake phrase.
+- `HeadsetMicrophone` requests the microphone of connected Bluetooth headphones and falls back to the phone's.
 - `CommandMatcher` compares both results, so “open instagram” still runs when open recognition hears “deepen intern gram”.
 - `OnDeviceTranscriber` (Android 13+) feeds the same audio to the phone's offline speech recognizer for full sentences. Vosk is the fallback.
 - `VoiceScrollService` is the foreground service that runs direct commands and the optional LLM agent. `Assistant` holds the state that the UI draws.

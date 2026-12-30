@@ -117,6 +117,12 @@ internal fun HomeScreen(
                 textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis
             )
         }
+        AnimatedVisibility(state.headset.isNotBlank()) {
+            Pill(
+                "Listening through ${state.headset}", MaterialTheme.colorScheme.primaryContainer,
+                MaterialTheme.colorScheme.onPrimaryContainer, Modifier.padding(top = 8.dp)
+            )
+        }
         AnimatedVisibility(state.phase == Phase.PREPARING) {
             val progress = state.progress
             val bar = Modifier.fillMaxWidth().padding(vertical = 8.dp)
