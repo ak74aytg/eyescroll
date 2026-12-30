@@ -27,7 +27,12 @@ import java.text.DateFormat
 import java.util.Date
 
 @Composable
-internal fun ActivityScreen(sessions: List<AgentConsoleStore.Session>, onClear: () -> Unit, padding: PaddingValues) = LazyColumn(
+internal fun ActivityScreen(
+    sessions: List<AgentConsoleStore.Session>, recordings: Int, onClear: () -> Unit,
+    /** Shares one recording by file name, or all of them for null. */
+    onShare: (String?) -> Unit,
+    onDeleteRecordings: () -> Unit, padding: PaddingValues
+) = LazyColumn(
     Modifier.fillMaxSize(), contentPadding = padding
 ) {
     item(key = "title") {
@@ -40,6 +45,16 @@ internal fun ActivityScreen(sessions: List<AgentConsoleStore.Session>, onClear: 
             Modifier.padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 16.dp)
         )
     }
+    if (recordings > 0) item(key = "recordings") {
+        Panel(Modifier.padding(start = 22.dp, end = 22.dp, bottom = 12.dp)) {
+            Text(if (recordings == 1) "1 recording saved" else "$recordings recordings saved", style = MaterialTheme.typography.titleMedium)
+            Quiet("JSON files with what I heard, every AI call, and text that was on your screen. Check who you send them to.", Modifier.padding(top = 4.dp))
+            Row {
+                TextButton({ onShare(null) }) { Text(if (recordings == 1) "Share" else "Share all") }
+                TextButton(onDeleteRecordings) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            }
+        }
+    }
     if (sessions.isEmpty()) item(key = "empty") {
         Panel(Modifier.padding(horizontal = 22.dp)) {
             Text("Nothing yet", style = MaterialTheme.typography.titleMedium)
@@ -47,12 +62,12 @@ internal fun ActivityScreen(sessions: List<AgentConsoleStore.Session>, onClear: 
         }
     }
     items(sessions, key = { it.id }) { session ->
-        SessionCard(session, Modifier.padding(start = 22.dp, end = 22.dp, bottom = 12.dp).animateItem())
+        SessionCard(session, onShare, Modifier.padding(start = 22.dp, end = 22.dp, bottom = 12.dp).animateItem())
     }
 }
 
 @Composable
-private fun SessionCard(session: AgentConsoleStore.Session, modifier: Modifier) = Panel(modifier.animateContentSize()) {
+private fun SessionCard(session: AgentConsoleStore.Session, onShare: (String?) -> Unit, modifier: Modifier) = Panel(modifier.animateContentSize()) {
     val time = remember(session.startedAtMillis) { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(session.startedAtMillis)) }
     Row {
         Text("“${session.request}”", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
@@ -78,6 +93,7 @@ private fun SessionCard(session: AgentConsoleStore.Session, modifier: Modifier) 
             )
         }
     }
+    session.recording?.let { TextButton({ onShare(it) }) { Text("Share JSON") } }
     if (session.replies.isNotEmpty()) {
         Spacer(Modifier.height(4.dp))
         Expandable("AI replies", if (session.replies.size == 1) "1 message" else "${session.replies.size} messages") {

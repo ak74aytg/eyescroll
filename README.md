@@ -1,6 +1,6 @@
 # EyeScroll
 
-EyeScroll is an Android app that sends screen gestures and system actions through spoken commands. Set an assistant name in Settings, then say **“hey [name]”** to activate commands and **“bye [name]”** to pause. Direct gesture, audio, and app navigation commands run locally using Vosk. Optional LLM mode can work through complex requests using the live accessibility tree, with each action reviewed before execution.
+EyeScroll is an Android app that sends screen gestures and system actions through spoken commands. Set an assistant name in Settings, then say **“hey [name]”** to activate commands and **“bye [name]”** to pause. Direct gesture, audio, and app navigation commands run locally using Vosk. Optional LLM mode can work through complex requests using the live accessibility tree. Risky actions, such as sending or paying, are reviewed before execution.
 
 ## Build
 
@@ -27,10 +27,18 @@ Connect an OpenAI-compatible provider in Settings, then turn on **AI mode**. Say
 - When a step is not clearly something you asked for, the box asks. Tap **Allow**, or say “hey [name], yes”.
 - For requests with more than one part, the box shows a short plan and ticks it off.
 - Before saying “done”, EyeScroll compares the final screen with what you asked. If it can't confirm the result, it keeps working, then tells you what it couldn't confirm. Turn this off with **Double-check results**.
+- The AI starts planning at the first short pause (0.6 seconds), while EyeScroll still waits to see if you go on. Nothing is tapped before the request is final. If you go on speaking, that plan is dropped, which costs an extra AI call. Turn it off with **Plan while you finish speaking**.
+- Steps that could do harm (sending, sharing, paying, deleting, unlabeled buttons, anything in payment or settings screens) get a second AI review first. Turn on **Review every step** to do this for all of them; each review adds a few seconds.
 - Turn on **Ask before every step** to approve each tap, swipe and text entry yourself.
 - Direct commands such as “down” still work without the wake phrase after the first “hey [name]”, and never go to the provider.
 
 The microphone remains active while voice scrolling is running so EyeScroll can hear your wake and pause phrases. All speech recognition happens on the phone; the app does not record or send audio.
+
+### Recording AI calls
+
+To find out why a request was slow or went wrong, turn on **Settings → Record AI calls** and repeat it. Each request is saved as one JSON file. In **Activity**, tap **Share JSON** on a request, or **Share all**.
+
+A file contains what each recognizer heard, every message to and from the provider with its duration, and what each step changed on screen. It contains text that was on your screen, such as names and messages, so check it before you share it. Calls marked “early” were made while you were still speaking, so their `at_ms` is negative. It never contains audio, screenshots or your API key. The newest 50 are kept until you delete them.
 
 ## Bluetooth headphones
 
@@ -59,15 +67,17 @@ The grant survives restarts and updates, but not uninstalling. It allows changin
 - `VoiceEngine` owns the microphone. `UtteranceAssembler` routes that one stream: a Vosk decoder constrained to known commands always listens, and open dictation runs only after the wake phrase.
 - `HeadsetMicrophone` requests the microphone of connected Bluetooth headphones and falls back to the phone's.
 - `CommandMatcher` compares both results, so “open instagram” still runs when open recognition hears “deepen intern gram”.
-- `OnDeviceTranscriber` (Android 13+) feeds the same audio to the phone's offline speech recognizer for full sentences. Vosk is the fallback.
+- `OnDeviceTranscriber` (Android 13+) feeds the same audio to the phone's offline speech recognizer for full sentences. It starts with the wake phrase, and is started again when it stops at a pause. The text shown while speaking is only replaced by a final result that is clearly the same sentence. Vosk is the fallback.
 - `VoiceScrollService` is the foreground service that runs direct commands and the optional LLM agent. `Assistant` holds the state that the UI draws.
 - `FloatingVoiceBox` shows `ui/VoiceBox` in an accessibility overlay window. The other screens are in `ui/`, built with Jetpack Compose.
 - `LaunchableAppCatalog` builds the command grammar and resolves installed app names.
 - `VoiceModelInstaller` downloads and safely extracts the chosen English Vosk model to app-private storage on first use.
 - `PrivacyPolicyActivity` presents the in-app privacy policy.
 - `EyeScrollSettings` persists command switches, assistant name, provider endpoint/model, and an Android Keystore-encrypted API key.
-- `AgentTask` runs one AI request: plan, act, and check. Its design follows [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), scaled down to a phone. It keeps the plan, the requirements and the facts seen on earlier screens, and accepts “done” only when the final check cites evidence that really exists. No NOCA code is used.
-- `LlmCommandAgent` makes the model calls: the next action from a fresh accessibility tree, a separate safety review of that action, and the final check. A malformed reply gets one correction.
+- `AgentTask` runs one AI request: plan, act, and check. Its design follows [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), scaled down to a phone. The model can name follow-up taps by their label; `AgentTask` runs them without another call if exactly one control has that label and the step is not risky. `EarlyPlan` is a first decision made before the request is final. It keeps the plan, the requirements and the facts seen on earlier screens, and accepts “done” only when the tapped switch visibly flipped or the final check cites evidence that really exists. No NOCA code is used.
+- `LlmCommandAgent` makes the model calls: the next action from a fresh accessibility tree, a separate review of risky actions, and the final check. It asks models that support it for low reasoning effort. A malformed reply gets one correction.
+- `StepSafety` decides on the phone which steps need a review, and compares the screens before and after a step, so the agent knows what a tap did and never taps a switch back off.
+- `Recordings` saves and shares the optional JSON recordings.
 - `AccessibilityLink` detects a dropped accessibility service, repairs it when allowed, and opens the phone's Autostart settings.
 - The Activity tab lists what was heard and done, with the raw planner and safety-review replies. It keeps at most 20 sessions in memory for the current app process; clearing or closing the process removes them.
 - `ScrollAccessibilityService` captures a structured tree, activates visible nodes, enters requested text, scrolls or drags controls, and sends system navigation actions for optional LLM tasks.
@@ -82,6 +92,6 @@ The grant survives restarts and updates, but not uninstalling. It allows changin
 - Android does not let regular apps force-stop other apps. “Close [app]” sends Back only when the named app is foreground; “close all” returns Home but leaves background apps under Android's control.
 - Android may block an app launch requested while EyeScroll is in the background; the voice notification reports this when detected. The installed-app name list is refreshed each time voice mode starts.
 - LLM tasks stop after 30 actions. Apps can omit, flatten, or obscure accessibility nodes, so EyeScroll may be unable to understand or operate some screens. Protected Android surfaces may block access, and the agent can only use actions exposed by Android Accessibility and this app.
-- LLM support is optional and disabled by default. Commands EyeScroll already understands stay on-device. When enabled for a complex task, the request and compact structured accessibility tree (visible labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider for each planning step. Each proposed action and target context is sent separately for review; text needed for a form the user explicitly asks to fill may also be sent. Microphone audio and screenshots are never sent. The API key is stored encrypted with Android Keystore.
+- LLM support is optional and disabled by default. Commands EyeScroll already understands stay on-device. When enabled for a complex task, the request and compact structured accessibility tree (visible labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider for each planning step. Risky actions and their target context are sent separately for review; text needed for a form the user explicitly asks to fill may also be sent. Microphone audio and screenshots are never sent. The API key is stored encrypted with Android Keystore.
 - Physical-device behavior still needs verification after building the streaming Vosk version, including first-run model download, repeated commands, mic-indicator continuity, stopping, and battery use.
 - Before a Play Store submission, choose a permanent package ID, host the privacy policy, finish Play Console declarations, and generate the required listing assets. See `PLAY_STORE_RELEASE.md`.

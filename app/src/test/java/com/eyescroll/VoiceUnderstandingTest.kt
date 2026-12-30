@@ -64,7 +64,8 @@ class VoiceUnderstandingTest {
             override fun onWake() { events += "wake" }
             override fun onInterim(text: String) { events += "interim:$text" }
             override fun onCommand(command: String) { events += "command:$command" }
-            override fun onRequest(transcripts: List<String>) { events += "request:$transcripts" }
+            override fun onRequest(heard: Heard) { events += "request:${heard.transcripts}" }
+            override fun onPause(text: String, fallback: String) { events += "pause:$text" }
             override fun onNothingHeard() { events += "nothing" }
             override fun onFalseWake() { events += "false wake" }
         })
@@ -115,5 +116,82 @@ class VoiceUnderstandingTest {
     @Test fun `background talk before the wake phrase is never dictated`() {
         run(20, Script(*Array(5) { "[unk]" to false }, "[unk]" to true), Script(*Array(20) { "private talk" to false }))
         assertEquals(listOf("constrained:[unk]"), events)
+    }
+
+    /** A transcriber whose text depends on the audio it was given. */
+    private class Phone(private val finals: List<String>, private val live: (chunks: Int) -> String, private val endsAt: Int = Int.MAX_VALUE) : RequestTranscriber {
+        var chunks = 0
+        override val partial get() = live(chunks)
+        override val ended get() = chunks >= endsAt
+        override fun write(samples: ShortArray, count: Int) { chunks++ }
+        override fun finish(onResult: (List<String>) -> Unit) = onResult(finals)
+        override fun cancel() = Unit
+    }
+    private fun waking(chunks: Int) = Script("hey bobby" to false, "hey bobby" to false, *Array(chunks) { "hey bobby [unk]" to false })
+
+    @Test fun `an empty final result does not replace what was on screen`() {
+        run(
+            40, waking(40), Script(*Array(3) { "" to false }, *Array(40) { "send in israel to grandeur" to false }),
+            Phone(emptyList(), { "send this real to pranav" })
+        )
+        assertEquals("request:[send this real to pranav, send in israel to grandeur]", events.last())
+    }
+
+    @Test fun `the better transcriber hears the whole request even when Vosk finds its first word late`() {
+        val phone = Phone(emptyList(), { if (it > 20) "send this reel to pranav" else "" })
+        run(60, waking(60), Script(*Array(30) { "" to false }, *Array(30) { "israel to" to false }), phone)
+        assertEquals("interim:send this reel to pranav", events[1])
+        assertEquals("request:[send this reel to pranav, israel to]", events.last())
+    }
+
+    @Test fun `a request with a pause in it is joined`() {
+        val phones = ArrayDeque(listOf(Phone(emptyList(), { "send this reel" }, endsAt = 10), Phone(listOf("to Pranav"), { "to pran" })))
+        val open = Script(*Array(12) { "send this reel" to false }, *Array(40) { "send this reel to branch" to false })
+        val assembler = UtteranceAssembler(waking(60), { open }, { phones.removeFirstOrNull() }, matcher, object : UtteranceAssembler.Listener {
+            override fun onConstrained(text: String) = Unit
+            override fun onWake() = Unit
+            override fun onInterim(text: String) = Unit
+            override fun onCommand(command: String) = Unit
+            override fun onRequest(heard: Heard) { events += heard.transcripts.first() }
+            override fun onNothingHeard() = Unit
+            override fun onFalseWake() = Unit
+        })
+        assembler.dictationAllowed = true
+        repeat(60) { assembler.feed(ShortArray(1600), 1600) }
+        assertEquals(listOf("send this reel to pranav"), events)
+    }
+
+    @Test fun `ranks the readings of real failed requests`() {
+        fun best(finals: List<String>, live: String, vosk: String) = CommandMatcher.rank(finals, live, vosk).first()
+        assertEquals("send the still to pra", best(emptyList(), "send the still to pra", "send a shield to kinda"))
+        assertEquals("spend this rel tu pra", best(emptyList(), "spend this rel tu pra", "standard israel to grandeur"))
+        assertEquals("send this reel to pranav", best(listOf("send this reel to pranav"), "spend this rel tu pra", "standard israel to grandeur"))
+        assertEquals("send this reel to pranav", best(listOf("send this reel to pranav"), "send this", ""))
+        // Results that lost the end or became something else.
+        assertEquals("send this real to pranav", best(listOf("send this"), "send this real to pranav", ""))
+        assertEquals("send this real to pranav", best(listOf("standard israel to grandeur"), "send this real to pranav", ""))
+        assertEquals("send this real to pranav", best(listOf("send in israel to grandeur"), "send this real to pranav", ""))
+        assertEquals("send a failed to canada", best(emptyList(), "", "send a failed to canada"))
+    }
+
+    @Test fun `a stray guess does not become a command`() {
+        assertEquals(false, CommandMatcher.isPlausibleReading("next reel", "like this reel"))
+        assertEquals(true, CommandMatcher.isPlausibleReading("open instagram", "open in stock ram"))
+    }
+
+    @Test fun `reports a pause once, well before the request ends`() {
+        val talk = Script(*Array(3) { "" to false }, *Array(60) { "like this reel" to false })
+        run(12, waking(60), talk)
+        assertEquals(listOf("wake", "interim:like this reel", "pause:like this reel"), events)
+        events.clear()
+        run(40, waking(60), Script(*Array(3) { "" to false }, *Array(60) { "like this reel" to false }))
+        assertEquals(1, events.count { it.startsWith("pause") })
+        assertEquals("request:[like this reel]", events.last())
+    }
+
+    @Test fun `does not report a pause for a direct command or an unconfirmed wake phrase`() {
+        run(12, Script("hey bobby" to false, "hey bobby" to false, *Array(40) { "hey bobby open instagram" to false }), Script(*Array(3) { "" to false }, *Array(40) { "deepen intern gram" to false }))
+        run(12, Script("hey bobby" to false, "hey bobby" to false, *Array(40) { "[unk]" to false }), Script(*Array(3) { "" to false }, *Array(40) { "keys on the table" to false }))
+        assertEquals(emptyList<String>(), events.filter { it.startsWith("pause") })
     }
 }

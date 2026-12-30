@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.Handler
@@ -91,25 +92,32 @@ class ScrollAccessibilityService : AccessibilityService() {
             val checked: Boolean,
             val selected: Boolean,
             val password: Boolean,
-            val signature: String
+            val signature: String,
+            /** Spoken state such as "Liked", when the app provides one. */
+            val state: String = ""
         ) {
+            /** False for pure layout, which only costs the model time to read. */
+            val isInformative get() = label.isNotEmpty() || viewId.isNotEmpty() || state.isNotEmpty() ||
+                clickable || longClickable || scrollable || editable || checked || selected || password
+
+            /** Leaves out everything that is empty or false. The id already says where the node sits in the tree. */
             fun toJson(): JSONObject = JSONObject()
                 .put("id", id)
-                .put("parent", parentId ?: JSONObject.NULL)
                 .put("class", className.substringAfterLast('.'))
-                .put("label", label)
-                .put("view_id", viewId)
                 .put("bounds", JSONArray().put(bounds.left).put(bounds.top).put(bounds.right).put(bounds.bottom))
-                .put("clickable", clickable)
-                .put("long_clickable", longClickable)
-                .put("scrollable", scrollable)
-                .put("editable", editable)
-                .put("focusable", focusable)
-                .put("enabled", enabled)
-                .put("checked", checked)
-                .put("selected", selected)
-                .put("password", password)
-                .put("signature", signature)
+                .apply {
+                    if (label.isNotEmpty()) put("label", label)
+                    if (viewId.isNotEmpty()) put("view_id", viewId.substringAfter(":id/"))
+                    if (state.isNotEmpty()) put("state", state)
+                    if (clickable) put("clickable", true)
+                    if (longClickable) put("long_clickable", true)
+                    if (scrollable) put("scrollable", true)
+                    if (editable) put("editable", true)
+                    if (!enabled) put("disabled", true)
+                    if (checked) put("checked", true)
+                    if (selected) put("selected", true)
+                    if (password) put("password", true)
+                }
         }
 
         data class ScreenSnapshot(
@@ -121,7 +129,7 @@ class ScrollAccessibilityService : AccessibilityService() {
             fun toJson(): JSONObject = JSONObject()
                 .put("package", packageName)
                 .put("screen", JSONArray().put(width).put(height))
-                .put("nodes", JSONArray().apply { nodes.forEach { put(it.toJson()) } })
+                .put("nodes", JSONArray().apply { nodes.filter { it.isInformative }.forEach { put(it.toJson()) } })
 
             fun node(id: String): ScreenNode? = nodes.firstOrNull { it.id == id }
 
@@ -137,6 +145,8 @@ class ScrollAccessibilityService : AccessibilityService() {
         fun captureScreenTree(): ScreenSnapshot {
             val service = instance ?: return ScreenSnapshot("", 0, 0, emptyList())
             return service.runOnMain {
+                // Some apps change a button without announcing it, and the cache would then show the old state.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) service.clearCache()
                 val root = service.rootInActiveWindow
                     ?: return@runOnMain ScreenSnapshot(foregroundPackageName.orEmpty(), 0, 0, emptyList())
                 val activePackage = root.packageName?.toString().orEmpty()
@@ -167,6 +177,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                         if (nodeSignature(node) != expectedSignature || !node.isVisibleToUser || !node.isEnabled) return@withNodeAtPath false
                         when (operation) {
                             "click" -> clickNode(service, node)
+                            "touch" -> tapBounds(service, Rect().also(node::getBoundsInScreen))
                             "long_click" -> longClickNode(service, node)
                             "set_text" -> setNodeText(node, value)
                             "scroll" -> scrollNode(service, node, direction)
@@ -223,7 +234,10 @@ class ScrollAccessibilityService : AccessibilityService() {
                     checked = node.isChecked,
                     selected = node.isSelected,
                     password = password,
-                    signature = nodeSignature(node)
+                    signature = nodeSignature(node),
+                    state = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !password) {
+                        node.stateDescription?.toString().orEmpty().take(MAX_LABEL_LENGTH)
+                    } else ""
                 )
             )
             for (index in 0 until node.childCount) {
@@ -496,7 +510,7 @@ class ScrollAccessibilityService : AccessibilityService() {
         private const val SCROLL_DURATION_MS = 320L
         private const val TAP_DURATION_MS = 80L
         private const val MAIN_THREAD_WAIT_MS = 2_000L
-        private const val MAX_SCREEN_NODES = 160
+        private const val MAX_SCREEN_NODES = 260
         private const val MAX_LABEL_LENGTH = 160
         private const val SIGNATURE_BYTES = 8
         private const val LONG_PRESS_MS = 800L

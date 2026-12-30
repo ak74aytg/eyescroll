@@ -65,9 +65,12 @@ internal object EyeScrollSettings {
         HEADSET_MICROPHONE("Listen through Bluetooth headphones", "Hears you away from the phone. While I listen, music plays at phone-call quality.", true),
         PHONE_RECOGNIZER("Use this phone's recognizer", "Android 13+. Offline and more accurate for full sentences.", true),
         QUIET_MEDIA("Pause media while I listen", "Keeps music and videos from drowning out your request.", true),
-        CHECK_RESULT("Double-check results", "Before saying “done”, compares the final screen with what you asked. One more AI call per request.", true),
+        EARLY_PLAN("Plan while you finish speaking", "Asks your AI provider at the first short pause, so I can act sooner. Costs an extra AI call when you go on speaking.", true),
+        CHECK_RESULT("Double-check results", "Before saying “done”, compares the final screen with what you asked. At most one more AI call, or two if something is missing.", true),
+        REVIEW_EVERY_STEP("Review every step", "A second AI call checks each step first, which makes requests slower. When off, only risky steps are reviewed, such as sending, paying or deleting.", false),
         ASK_EVERY_STEP("Ask before every step", "Waits for your OK before each tap, swipe or text entry.", false),
-        SPOKEN_REPLIES("Speak replies", "Reads the result of a request aloud.", false)
+        SPOKEN_REPLIES("Speak replies", "Reads the result of a request aloud.", false),
+        RECORD_AI("Record AI calls", "Saves what I heard and everything sent to and received from your AI provider, including text on your screen, as JSON files on this phone. Share or delete them in Activity.", false)
     }
 
     data class LlmConfig(val endpoint: String, val model: String, val apiKey: String)

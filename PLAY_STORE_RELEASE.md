@@ -9,7 +9,7 @@ This project is prepared for a future Play Console submission, but it is not rea
 - Includes a privacy policy screen and a matching draft policy at `PRIVACY_POLICY.md`.
 - Adds an adaptive launcher icon, a 512×512 Play listing icon at `store-assets/eyescroll-icon-512.png`, and a release version (`versionCode` 2, `versionName` 1.1.0).
 - Includes a draft Play listing description and Accessibility API explanation at `STORE_LISTING_DRAFT.md`.
-- Vosk transcribes audio locally. Optional LLM mode is disabled by default; direct commands EyeScroll understands stay on-device. For complex tasks, the spoken request and a structured accessibility tree (labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider step by step. Each proposed action and its target context is also sent for review; explicitly requested form-entry text may be sent. No audio or screenshots are sent.
+- Vosk transcribes audio locally. Optional LLM mode is disabled by default; direct commands EyeScroll understands stay on-device. For complex tasks, the spoken request and a structured accessibility tree (labels, element types, coordinates, and hierarchy) are sent to the configured HTTPS provider step by step. Proposed actions with a lasting effect, and their target context, are also sent for review; explicitly requested form-entry text may be sent. No audio or screenshots are sent.
 
 ## Required before submission
 
@@ -27,5 +27,5 @@ This project is prepared for a future Play Console submission, but it is not rea
 - Google Play requires a current target API. Requirements can change; check the Play Console policy page again at submission time.
 - Accessibility use requires an accurate Play declaration and listing explanation. This is a general hands-free convenience app, so it should not claim `isAccessibilityTool` status without changing its primary purpose to disability support.
 - The speech model is downloaded once over HTTPS. Its host may see standard network metadata such as an IP address. Microphone audio stays on-device for recognition.
-- Optional LLM mode sends complex command text, a structured accessibility tree, each proposed action, target context, and requested form-entry text to the configured provider step by step. Reassess provider data handling, security, and Play policy requirements before publication.
+- Optional LLM mode sends complex command text, a structured accessibility tree, proposed actions with a lasting effect, target context, and requested form-entry text to the configured provider step by step. Reassess provider data handling, security, and Play policy requirements before publication.
 - Google Play review approval is not guaranteed by build configuration or this checklist.
