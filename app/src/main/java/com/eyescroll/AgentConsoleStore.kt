@@ -1,25 +1,39 @@
 package com.eyescroll
 
-/** Keeps a small, in-memory transcript of LLM replies for the Console tab. */
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** Keeps a small, in-memory transcript of what was heard and done, for the Activity tab. */
 internal object AgentConsoleStore {
     data class Reply(val phase: String, val text: String, val timestampMillis: Long)
-    data class Session(val id: Long, val request: String, val startedAtMillis: Long, val replies: List<Reply>)
+    data class Session(
+        val id: Long, val request: String, val startedAtMillis: Long, val replies: List<Reply>, val outcome: String,
+        val plan: List<PlanStep> = emptyList(), val checks: List<Check> = emptyList()
+    )
 
     private data class MutableSession(
         val id: Long,
         val request: String,
         val startedAtMillis: Long,
-        val replies: MutableList<Reply> = mutableListOf()
+        val replies: MutableList<Reply> = mutableListOf(),
+        var outcome: String = "",
+        var plan: List<PlanStep> = emptyList(),
+        var checks: List<Check> = emptyList()
     )
 
     private val sessions = ArrayDeque<MutableSession>()
     private var nextId = 1L
+    private val mutableFeed = MutableStateFlow<List<Session>>(emptyList())
+    /** Newest first. */
+    val feed: StateFlow<List<Session>> = mutableFeed.asStateFlow()
 
     @Synchronized
     fun start(request: String): Long {
         val session = MutableSession(nextId++, request.take(MAX_REQUEST_LENGTH), System.currentTimeMillis())
         sessions.addLast(session)
         while (sessions.size > MAX_SESSIONS) sessions.removeFirst()
+        publish()
         return session.id
     }
 
@@ -30,16 +44,39 @@ internal object AgentConsoleStore {
         if (session.replies.size > MAX_REPLIES_PER_SESSION) {
             session.replies.removeAt(0)
         }
+        publish()
+    }
+
+    /** Sets the one-line result shown under the request. */
+    @Synchronized
+    fun finish(sessionId: Long, outcome: String) {
+        sessions.firstOrNull { it.id == sessionId }?.outcome = outcome
+        publish()
     }
 
     @Synchronized
-    fun snapshot(): List<Session> = sessions.reversed().map { session ->
-        Session(session.id, session.request, session.startedAtMillis, session.replies.toList())
+    fun setPlan(sessionId: Long, plan: List<PlanStep>) {
+        sessions.firstOrNull { it.id == sessionId }?.plan = plan
+        publish()
+    }
+
+    /** Sets the result of the final check. */
+    @Synchronized
+    fun setChecks(sessionId: Long, checks: List<Check>) {
+        sessions.firstOrNull { it.id == sessionId }?.checks = checks
+        publish()
+    }
+
+    private fun publish() {
+        mutableFeed.value = sessions.reversed().map { session ->
+            Session(session.id, session.request, session.startedAtMillis, session.replies.toList(), session.outcome, session.plan, session.checks)
+        }
     }
 
     @Synchronized
     fun clear() {
         sessions.clear()
+        publish()
     }
 
     private const val MAX_SESSIONS = 20

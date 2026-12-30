@@ -10,35 +10,40 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.zip.ZipInputStream
 
-/** Downloads and safely extracts the small offline model once into app-private storage. */
+/** Offline Vosk models the user can choose from. [language] also selects the phone's own recognizer. */
+internal enum class VoiceModel(val directoryName: String, val label: String, val detail: String, val language: String) {
+    COMPACT("vosk-model-small-en-us-0.15", "US English", "Best for most people · 40 MB", "en-US"),
+    INDIAN("vosk-model-small-en-in-0.4", "Indian English", "Try this if I mishear an Indian accent · 36 MB", "en-IN")
+}
+
+/** Downloads and safely extracts each offline voice model once into app-private storage. */
 internal object VoiceModelInstaller {
-    private const val MODEL_NAME = "vosk-model-small-en-us-0.15"
-    private const val MODEL_URL = "https://alphacephei.com/vosk/models/$MODEL_NAME.zip"
     private const val MAX_ARCHIVE_BYTES = 120L * 1024 * 1024
     private const val MAX_EXTRACTED_BYTES = 500L * 1024 * 1024
 
     @Throws(IOException::class)
-    fun prepare(context: Context, onProgress: (Int) -> Unit): File {
-        val modelDirectory = File(context.filesDir, MODEL_NAME)
+    fun prepare(context: Context, voiceModel: VoiceModel, onProgress: (Int) -> Unit): File {
+        val modelName = voiceModel.directoryName
+        val modelDirectory = File(context.filesDir, modelName)
         if (isCompleteModel(modelDirectory)) return modelDirectory
 
-        val archive = File(context.filesDir, "$MODEL_NAME.zip")
-        val partialArchive = File(context.filesDir, "$MODEL_NAME.zip.part")
-        val extractionRoot = File(context.filesDir, "$MODEL_NAME.extracting")
+        val archive = File(context.filesDir, "$modelName.zip")
+        val partialArchive = File(context.filesDir, "$modelName.zip.part")
+        val extractionRoot = File(context.filesDir, "$modelName.extracting")
         modelDirectory.deleteRecursively()
         archive.delete()
         extractionRoot.deleteRecursively()
         partialArchive.delete()
 
         try {
-            download(partialArchive, onProgress)
+            download("https://alphacephei.com/vosk/models/$modelName.zip", partialArchive, onProgress)
             if (!partialArchive.renameTo(archive)) {
                 throw IOException("Could not save downloaded voice model")
             }
             extractionRoot.mkdirsOrThrow()
             extractSafely(archive, extractionRoot)
 
-            val extractedModel = File(extractionRoot, MODEL_NAME)
+            val extractedModel = File(extractionRoot, modelName)
             if (!isCompleteModel(extractedModel)) {
                 throw IOException("Downloaded voice model is incomplete")
             }
@@ -54,8 +59,8 @@ internal object VoiceModelInstaller {
         }
     }
 
-    private fun download(destination: File, onProgress: (Int) -> Unit) {
-        val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
+    private fun download(url: String, destination: File, onProgress: (Int) -> Unit) {
+        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
             readTimeout = 45_000
             instanceFollowRedirects = true

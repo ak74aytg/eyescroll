@@ -1,3 +1,4 @@
 <resources>
     <color name="eyescroll_icon_background">#101512</color>
+    <color name="window_background">#FFF4DF</color>
 </resources>

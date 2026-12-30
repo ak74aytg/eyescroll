@@ -60,10 +60,21 @@ internal object EyeScrollSettings {
         COMMAND_SYSTEM_NAVIGATION to "Open notifications, quick settings, Recents (LLM)"
     )
 
+    enum class Option(val label: String, val detail: String, val default: Boolean) {
+        FLOATING_BOX("Floating voice box", "Shows what I hear, over any app, after the wake phrase.", true),
+        HEADSET_MICROPHONE("Listen through Bluetooth headphones", "Hears you away from the phone. While I listen, music plays at phone-call quality.", true),
+        PHONE_RECOGNIZER("Use this phone's recognizer", "Android 13+. Offline and more accurate for full sentences.", true),
+        QUIET_MEDIA("Pause media while I listen", "Keeps music and videos from drowning out your request.", true),
+        CHECK_RESULT("Double-check results", "Before saying “done”, compares the final screen with what you asked. One more AI call per request.", true),
+        ASK_EVERY_STEP("Ask before every step", "Waits for your OK before each tap, swipe or text entry.", false),
+        SPOKEN_REPLIES("Speak replies", "Reads the result of a request aloud.", false)
+    }
+
     data class LlmConfig(val endpoint: String, val model: String, val apiKey: String)
 
     private const val PREFS = "eyescroll_user_settings_v1"
     private const val KEY_AGENT_NAME = "agent_name"
+    private const val KEY_VOICE_MODEL = "voice_model"
     private const val KEY_LLM_ENABLED = "llm_enabled"
     private const val KEY_LLM_ENDPOINT = "llm_endpoint"
     private const val KEY_LLM_MODEL = "llm_model"
@@ -91,6 +102,21 @@ internal object EyeScrollSettings {
 
     fun setLlmEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_LLM_ENABLED, enabled).apply()
+    }
+
+    fun voiceModel(context: Context): VoiceModel =
+        prefs(context).getString(KEY_VOICE_MODEL, null)
+            ?.let { saved -> VoiceModel.entries.firstOrNull { it.name == saved } } ?: VoiceModel.COMPACT
+
+    fun setVoiceModel(context: Context, model: VoiceModel) {
+        prefs(context).edit().putString(KEY_VOICE_MODEL, model.name).apply()
+    }
+
+    fun isOptionEnabled(context: Context, option: Option): Boolean =
+        prefs(context).getBoolean("option_${option.name.lowercase()}", option.default)
+
+    fun setOptionEnabled(context: Context, option: Option, enabled: Boolean) {
+        prefs(context).edit().putBoolean("option_${option.name.lowercase()}", enabled).apply()
     }
 
     fun llmConfig(context: Context): LlmConfig {
