@@ -9,7 +9,9 @@ internal object AgentConsoleStore {
     data class Reply(val phase: String, val text: String, val timestampMillis: Long)
     data class Session(
         val id: Long, val request: String, val startedAtMillis: Long, val replies: List<Reply>, val outcome: String,
-        val plan: List<PlanStep> = emptyList(), val checks: List<Check> = emptyList()
+        val plan: List<PlanStep> = emptyList(), val checks: List<Check> = emptyList(),
+        /** File name of the saved recording, if there is one. */
+        val recording: String? = null
     )
 
     private data class MutableSession(
@@ -19,7 +21,8 @@ internal object AgentConsoleStore {
         val replies: MutableList<Reply> = mutableListOf(),
         var outcome: String = "",
         var plan: List<PlanStep> = emptyList(),
-        var checks: List<Check> = emptyList()
+        var checks: List<Check> = emptyList(),
+        var recording: String? = null
     )
 
     private val sessions = ArrayDeque<MutableSession>()
@@ -67,9 +70,22 @@ internal object AgentConsoleStore {
         publish()
     }
 
+    @Synchronized
+    fun setRecording(sessionId: Long, name: String) {
+        sessions.firstOrNull { it.id == sessionId }?.recording = name
+        publish()
+    }
+
+    /** Call after the recordings are deleted. */
+    @Synchronized
+    fun forgetRecordings() {
+        sessions.forEach { it.recording = null }
+        publish()
+    }
+
     private fun publish() {
         mutableFeed.value = sessions.reversed().map { session ->
-            Session(session.id, session.request, session.startedAtMillis, session.replies.toList(), session.outcome, session.plan, session.checks)
+            Session(session.id, session.request, session.startedAtMillis, session.replies.toList(), session.outcome, session.plan, session.checks, session.recording)
         }
     }
 

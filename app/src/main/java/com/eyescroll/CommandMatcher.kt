@@ -111,12 +111,32 @@ internal class CommandMatcher(agentName: String, appNames: Collection<String>) {
         private const val WAKE_MATCH = 0.68f
         private const val NAME_MATCH = 0.75f
         private const val MIN_FUZZY_LENGTH = 6
+        /** On real failed requests, polished text scored 0.85 or more and a different sentence 0.70 or less. */
+        private const val SAME_SENTENCE = 0.78f
+        private const val KEPT_LENGTH = 0.8f
 
         /** Vosk reports breaths and background hum as these filler words. */
         fun isNoise(text: String): Boolean =
             LaunchableAppCatalog.normalize(text).split(' ').all { it.isBlank() || it in NOISE_WORDS }
 
         fun dropLeadingNoise(text: String): String = text.split(' ').dropWhile { it in NOISE_WORDS }.joinToString(" ")
+
+        /**
+         * Orders the readings of one request, best first. [live] is what the user saw while speaking. A final result
+         * may polish it, but one that lost words or says something else must not replace it. [fallback] is always last:
+         * it comes from the weakest recognizer.
+         */
+        fun rank(finals: List<String>, live: String, fallback: String): List<String> {
+            val top = finals.firstOrNull().orEmpty()
+            val polished = live.isBlank() || (
+                top.length >= live.length * KEPT_LENGTH &&
+                    maxOf(similarity(top, live), similarity(top.take(live.length), live)) >= SAME_SENTENCE
+                )
+            return (if (polished) finals + live else listOf(live) + finals).plus(fallback).filter { it.isNotBlank() }.distinct()
+        }
+
+        /** True when [guess], a command found in a lower-ranked reading, could be what [best] was meant to be. */
+        fun isPlausibleReading(guess: String, best: String): Boolean = guess == best || similarity(guess, best) >= SAME_SENTENCE
 
         /** 0..1 likeness that ignores word boundaries and averages spelling with sound. */
         fun similarity(first: String, second: String): Float {

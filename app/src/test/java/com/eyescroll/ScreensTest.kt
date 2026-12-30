@@ -100,9 +100,9 @@ class ScreensTest {
                         Check("The message was sent to Priya", Check.Status.UNMET, "The text is still in the input field")
                     )
                 ),
-                AgentConsoleStore.Session(2, "open instagram and like the first post", 0, replies, "Liked the first post"),
+                AgentConsoleStore.Session(2, "open instagram and like the first post", 0, replies, "Liked the first post", recording = "eyescroll-1.json"),
                 AgentConsoleStore.Session(1, "scroll down", 0, emptyList(), "Scrolled down")
-            ), {}, PaddingValues(top = 32.dp)
+            ), 2, {}, {}, {}, PaddingValues(top = 32.dp)
         )
     }
 

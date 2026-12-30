@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -15,6 +16,7 @@ import android.util.Log
 import androidx.annotation.RequiresApi
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Collections
 import java.util.concurrent.LinkedBlockingQueue
 
 /**
@@ -30,10 +32,18 @@ internal class OnDeviceTranscriber(
 ) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var failures = 0
+    @Volatile private var unusable = false
+    @Volatile private var retryAt = 0L
     @Volatile private var modelRequested = false
 
-    /** Null once the recognizer has proven unusable on this phone; Vosk then carries on alone. */
-    fun open(): RequestTranscriber? = if (failures >= MAX_FAILURES) null else Session()
+    /** Null when the recognizer cannot be used on this phone, or needs a rest after failing; Vosk then carries on alone. */
+    fun open(): RequestTranscriber? = if (unusable || SystemClock.elapsedRealtime() < retryAt) null else Session()
+
+    private fun onFailure() {
+        if (++failures < MAX_FAILURES) return
+        failures = 0
+        retryAt = SystemClock.elapsedRealtime() + RETRY_AFTER_MS
+    }
 
     private fun intent() = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
         .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -41,18 +51,23 @@ internal class OnDeviceTranscriber(
         .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 4)
         .putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-        .putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList(hints.take(MAX_HINTS)))
+        .putStringArrayListExtra(RecognizerIntent.EXTRA_BIASING_STRINGS, ArrayList((COMMON_PHRASES + hints).take(MAX_HINTS)))
 
     private inner class Session : RequestTranscriber, RecognitionListener {
         @Volatile override var partial = ""
             private set
+        @Volatile override var ended = false
+            private set
+        private val events = Collections.synchronizedList(mutableListOf<String>())
+        override val log: List<String> get() = synchronized(events) { events.toList() }
+        private val startedAt = SystemClock.elapsedRealtime()
         private val readEnd: ParcelFileDescriptor
         private val audio = LinkedBlockingQueue<ByteArray>()
         private var recognizer: SpeechRecognizer? = null
         private var results: List<String>? = null
         private var callback: ((List<String>) -> Unit)? = null
         private var closed = false
-        private val timeout = Runnable { complete(listOf(partial)) }
+        private val timeout = Runnable { note("no final result in time"); complete(emptyList()) }
 
         init {
             val (read, write) = ParcelFileDescriptor.createPipe()
@@ -72,6 +87,8 @@ internal class OnDeviceTranscriber(
             main.post(::begin)
         }
 
+        private fun note(event: String) { events += "${SystemClock.elapsedRealtime() - startedAt} ms: $event" }
+
         private fun begin() {
             if (closed) return
             try {
@@ -87,7 +104,8 @@ internal class OnDeviceTranscriber(
                 }
             } catch (error: RuntimeException) {
                 Log.w(TAG, "On-device recognizer could not start", error)
-                failures = MAX_FAILURES
+                note("could not start: ${error.message}")
+                unusable = true
                 complete(emptyList())
             }
         }
@@ -101,11 +119,12 @@ internal class OnDeviceTranscriber(
         override fun finish(onResult: (List<String>) -> Unit) {
             audio.offer(END)
             main.post {
+                note("end of request")
                 val ready = results
                 if (ready != null || closed) onResult(ready.orEmpty())
                 else {
                     callback = onResult
-                    main.postDelayed(timeout, FINISH_TIMEOUT_MS)
+                    main.postDelayed(timeout, if (partial.isBlank()) FINISH_TIMEOUT_MS else POLISH_TIMEOUT_MS)
                 }
             }
         }
@@ -117,8 +136,11 @@ internal class OnDeviceTranscriber(
 
         private fun complete(transcripts: List<String>) {
             if (closed) return
-            val usable = transcripts.filter { it.isNotBlank() }
+            // The final result is sometimes empty although the live text was right.
+            val usable = transcripts.filter { it.isNotBlank() }.ifEmpty { listOf(partial).filter { it.isNotBlank() } }
             results = usable
+            CommandMatcher.rank(usable, partial, "").firstOrNull()?.let { partial = it }
+            ended = true
             release()
             callback?.invoke(usable)
             callback = null
@@ -136,31 +158,38 @@ internal class OnDeviceTranscriber(
 
         override fun onPartialResults(partialResults: Bundle?) {
             partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                ?.takeIf { it.isNotBlank() }?.let { partial = it }
+                ?.takeIf { it.isNotBlank() && it != partial }?.let {
+                    failures = 0
+                    partial = it
+                    note("live: $it")
+                }
         }
 
         override fun onResults(finalResults: Bundle?) {
             failures = 0
-            complete(finalResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty())
+            val transcripts = finalResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+            note("final: $transcripts")
+            complete(transcripts)
         }
 
         override fun onError(error: Int) {
             if (closed) return
             Log.w(TAG, "On-device recognizer error $error")
+            note("error $error")
             when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> Unit
                 SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
                     // Supported but not installed yet. Ask once; later requests use it when it is ready.
-                    if (modelRequested) failures++
+                    if (modelRequested) onFailure()
                     else {
                         modelRequested = true
                         runCatching { recognizer?.triggerModelDownload(intent()) }
                     }
                 }
-                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> failures = MAX_FAILURES
-                else -> failures++
+                SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> unusable = true
+                else -> onFailure()
             }
-            complete(listOf(partial))
+            complete(emptyList())
         }
 
         override fun onReadyForSpeech(params: Bundle?) = Unit
@@ -175,7 +204,15 @@ internal class OnDeviceTranscriber(
         private const val TAG = "EyeScrollTranscriber"
         private const val MAX_FAILURES = 3
         private const val MAX_HINTS = 150
+        private const val RETRY_AFTER_MS = 60_000L
         private const val FINISH_TIMEOUT_MS = 1_800L
+        /** Shorter, because the live text is already good enough to use. */
+        private const val POLISH_TIMEOUT_MS = 1_200L
+        /** Words people say to this app that general speech models tend to spell differently, such as "real". */
+        private val COMMON_PHRASES = listOf(
+            "reel", "this reel", "like this reel", "send this reel to", "share this reel with", "save this reel",
+            "next reel", "previous reel", "like this post", "comment on this reel", "open the chat with", "story"
+        )
         private val END = ByteArray(0)
     }
 }

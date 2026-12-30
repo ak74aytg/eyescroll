@@ -42,7 +42,8 @@ internal interface AgentHost {
     fun hasFollowUps(): Boolean
     fun screen(): ScrollAccessibilityService.Companion.ScreenSnapshot
     fun isAllowed(action: LlmCommandAgent.Action): Boolean
-    fun perform(action: LlmCommandAgent.Action): Result
+    /** [asTouch] sends a tap as a real touch, for apps that ignore the accessibility click. */
+    fun perform(action: LlmCommandAgent.Action, asTouch: Boolean): Result
     fun showPlan(plan: List<PlanStep>)
     fun showProgress(step: Int, message: String)
     fun showChecks(checks: List<Check>)
@@ -92,16 +93,35 @@ internal class AgentTask(
     private val earlierRequests: List<String>,
     private val installedApps: List<String>,
     private val askEveryStep: Boolean,
-    private val checkResult: Boolean
+    private val checkResult: Boolean,
+    /** Off: only steps that [StepRisk] finds risky get the separate review. */
+    private val reviewEveryStep: Boolean
 ) {
     class Outcome(val success: Boolean, val message: String)
 
     private val memory = AgentMemory()
     private val additions = mutableListOf<String>()
 
+    private class Performed(
+        val action: LlmCommandAgent.Action, val change: ScreenChange,
+        val target: ScrollAccessibilityService.Companion.ScreenNode?
+    ) {
+        /** Ids are only positions, so on a new screen the same id can be a different control. */
+        fun isRepeatedBy(next: LlmCommandAgent.Action, screen: ScrollAccessibilityService.Companion.ScreenSnapshot): Boolean {
+            if (!next.repeats(action)) return false
+            val now = screen.node(next.nodeId) ?: return target == null
+            return target != null && now.className == target.className && now.viewId == target.viewId && now.bounds == target.bounds &&
+                (now.label == target.label || change.onTarget)
+        }
+    }
+    /** Null [outcome] means cancelled. */
+    private class End(val outcome: Outcome?)
+
+    private var last: Performed? = null
+    private var failedChecks = 0
+
     /** Returns null when the task was cancelled. */
     fun run(): Outcome? {
-        var failedChecks = 0
         var requirementsOpen = true
         for (number in 1..MAX_STEPS) {
             if (!host.isCurrent()) return null
@@ -124,33 +144,31 @@ internal class AgentTask(
                 host.showPlan(step.plan)
             }
 
-            if (step.done) {
+            val message = step.summary.take(MAX_MESSAGE_LENGTH).ifBlank { "Done" }
+            val action = step.action
+            val previous = last?.takeIf { action != null && it.isRepeatedBy(action, screen) }
+            // Next to "done", the action that just ran is an echo, and running it again could undo it. It is a deliberate
+            // retry only after a check found the work undone, and if the tapped control did not change.
+            val echo = step.done && previous != null && (previous.change.onTarget || memory.openIssues.isEmpty())
+            if ((step.done && action == null) || echo || previous?.change?.toggled == true) {
                 if (host.hasFollowUps()) continue
-                val message = step.summary.take(MAX_MESSAGE_LENGTH).ifBlank { "Done" }
                 if (!step.achieved) return Outcome(false, message)
                 if (!checkResult) return finished(message)
-                host.showProgress(number, "Checking that it worked")
-                val checks = check(context, message)
-                if (!host.isCurrent()) return null
-                if (host.hasFollowUps()) continue
-                if (checks == null) return finished("$message (I couldn't double-check this)")
-                host.showChecks(checks)
-                val missing = checks.filter { it.status != Check.Status.SATISFIED }
-                if (missing.isEmpty()) return finished(message)
-                if (++failedChecks > MAX_FAILED_CHECKS) {
-                    return Outcome(false, "I couldn't confirm: ${missing.first().requirement}".take(MAX_MESSAGE_LENGTH))
-                }
-                memory.openIssues = missing.map { "${it.requirement}: ${it.status.name.lowercase()}, ${it.reason}" }
-                memory.history.add("$number: said it was finished, but the final check disagreed")
-                continue
+                val end = confirm(number, context, message) ?: continue
+                return end.outcome
             }
-
-            val action = step.action ?: error("The LLM did not provide the next action.")
+            if (action == null) error("The LLM did not provide the next action.")
             if (!host.isAllowed(action)) {
                 return Outcome(false, "Turn on “${action.type.replace('_', ' ')}” in Settings to continue")
             }
+
+            val ignored = previous?.takeIf { action.type in TAPS && !it.change.happened }
+            if (ignored != null && ignored.action === lastTouch) {
+                return Outcome(false, "Nothing happened when I tried: ${step.summary.take(100)}")
+            }
             host.showProgress(number, step.summary)
-            val review = brain.review(command, context, action, screen, memory)
+            val risky = reviewEveryStep || StepRisk.needsReview(action, screen)
+            val review = if (risky) brain.review(command, context, action, screen, memory) else LlmCommandAgent.Review(true, "")
             if (!host.isCurrent()) return null
             if (!review.safe || (askEveryStep && action.type !in READING_ACTIONS)) {
                 val reason = if (review.safe) "You asked me to check each step with you." else review.reason
@@ -160,17 +178,59 @@ internal class AgentTask(
                 host.log("Your answer", if (allowed) "Allowed" else "Not allowed")
                 if (!allowed) return Outcome(false, "Stopped before: ${step.summary.take(100)}")
             }
-            when (host.perform(action)) {
+            when (host.perform(action, asTouch = ignored != null)) {
                 AgentHost.Result.BLOCKED -> return Outcome(false, "Android blocked: ${step.summary.take(100)}")
-                AgentHost.Result.STALE -> memory.history.add("$number: target changed; inspect the new screen")
-                AgentHost.Result.DONE -> {
-                    memory.history.add("$number: ${step.summary.take(100)} (${action.type})")
-                    memory.performed.add(number)
-                    if (action.type != "wait") host.settle()
-                }
+                AgentHost.Result.STALE -> { memory.history.add("$number: target changed; inspect the new screen"); continue }
+                AgentHost.Result.DONE -> Unit
             }
+            memory.performed.add(number)
+            if (action.type == "wait") {
+                memory.history.add("$number: waited")
+                continue
+            }
+            host.settle()
+            val change = ScreenChange.between(screen, host.screen(), action.nodeId)
+            last = Performed(action, change, screen.node(action.nodeId))
+            if (ignored != null) lastTouch = action
+            // Typed text is kept out of the tree, so its arrival cannot be seen there.
+            val effect = if (action.type == "set_text") "text entered" else change.text
+            memory.history.add("$number: ${step.summary.take(100)} (${action.type}) → $effect")
+            host.log("Step $number", "${action.type}: $effect")
+
+            if (!step.done) continue
+            if (!host.isCurrent()) return null
+            if (host.hasFollowUps()) continue
+            // The tapped switch itself changed, and that was all the user asked for: no need to ask the model again.
+            if (change.onTarget && !risky && memory.requirements.size == 1 && memory.plan.size <= 1) {
+                host.showChecks(memory.requirements.map { Check(it, Check.Status.SATISFIED, "") })
+                return finished(message)
+            }
+            if (!checkResult) { if (change.happened) return finished(message) else continue }
+            val end = confirm(number, context, message) ?: continue
+            return end.outcome
         }
         return Outcome(false, "Paused after $MAX_STEPS steps to avoid a loop")
+    }
+
+    /** The last action that was sent as a real touch, because the first try changed nothing. */
+    private var lastTouch: LlmCommandAgent.Action? = null
+
+    /** Checks the result with the assessor. Null sends the agent back to work. */
+    private fun confirm(number: Int, context: LlmCommandAgent.RequestContext, message: String): End? {
+        host.showProgress(number, "Checking that it worked")
+        val checks = check(context, message)
+        if (!host.isCurrent()) return End(null)
+        if (host.hasFollowUps()) return null
+        if (checks == null) return End(finished("$message (I couldn't double-check this)"))
+        host.showChecks(checks)
+        val missing = checks.filter { it.status != Check.Status.SATISFIED }
+        if (missing.isEmpty()) return End(finished(message))
+        if (++failedChecks > MAX_FAILED_CHECKS) {
+            return End(Outcome(false, "I couldn't confirm: ${missing.first().requirement}".take(MAX_MESSAGE_LENGTH)))
+        }
+        memory.openIssues = missing.map { "${it.requirement}: ${it.status.name.lowercase()}, ${it.reason}" }
+        memory.history.add("$number: said it was finished, but the final check disagreed")
+        return null
     }
 
     private fun finished(message: String): Outcome {
@@ -217,8 +277,9 @@ internal class AgentTask(
         const val MAX_STEPS = 30
         const val MAX_REQUIREMENTS = 8
         /** Failed final checks that send the agent back to work. The next one ends the task as unconfirmed. */
-        const val MAX_FAILED_CHECKS = 2
+        const val MAX_FAILED_CHECKS = 1
         const val MAX_MESSAGE_LENGTH = 280
+        val TAPS = setOf("click_node", "long_click_node")
         /** Actions that only look around. */
         val READING_ACTIONS = setOf("wait", "scroll_node")
     }

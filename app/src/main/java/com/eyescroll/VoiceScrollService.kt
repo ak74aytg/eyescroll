@@ -19,6 +19,7 @@ import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import org.vosk.Model
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -232,11 +233,11 @@ class VoiceScrollService : Service(), Assistant.Controls {
         override fun onCommand(command: String) = onMain {
             stopListening()
             Assistant.update { it.copy(heard = command, heardIsFinal = true) }
-            if (!runKnownCommand(command)) understandRequest(listOf(command))
+            if (!runKnownCommand(command)) understandRequest(Heard(listOf(command)))
         }
-        override fun onRequest(transcripts: List<String>) = onMain {
+        override fun onRequest(heard: Heard) = onMain {
             stopListening()
-            understandRequest(transcripts)
+            understandRequest(heard)
         }
         override fun onNothingHeard() = onMain {
             stopListening()
@@ -292,13 +293,16 @@ class VoiceScrollService : Service(), Assistant.Controls {
         return true
     }
 
-    private fun understandRequest(transcripts: List<String>) {
+    private fun understandRequest(heard: Heard) {
+        val transcripts = heard.transcripts
         val best = transcripts.firstOrNull { it.isNotBlank() } ?: run { if (isBusy) resumeBusyView() else rest(); return }
         Assistant.update { it.copy(heard = best, heardIsFinal = true) }
         for (transcript in transcripts) {
             val command = matcher.resolve(transcript) ?: continue
             // Approval must be the best reading, not one of the guesses behind it.
             if (command == "yes" && transcript != best) continue
+            // Nor may a stray guess turn a full sentence into some other command.
+            if (transcript != best && !CommandMatcher.isPlausibleReading(command, best)) continue
             if (runKnownCommand(command)) return
         }
         when {
@@ -310,7 +314,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 followUps.add(best)
                 if (awaitingAnswer) resumeBusyView() else show(Phase.WORKING, message = "Got it, adjusting")
             }
-            else -> startRequest(best, transcripts.filter { it != best })
+            else -> startRequest(best, transcripts.filter { it != best }, heard)
         }
     }
 
@@ -376,7 +380,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         if (text.isBlank() || engine == null) return
         stopListening()
         commandModeEnabled = true
-        understandRequest(listOf(text.trim()))
+        understandRequest(Heard(listOf(text.trim())))
     }
 
     override fun beginEditing() {
@@ -567,7 +571,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
 
     @Volatile private var awaitingAnswer = false
 
-    private fun startRequest(command: String, otherTranscripts: List<String>) {
+    private fun startRequest(command: String, otherTranscripts: List<String>, heard: Heard? = null) {
         // Without the service the agent would plan against an empty screen.
         if (!requireAccessibility()) {
             finish(Phase.PROBLEM, currentStatus, PROBLEM_MS)
@@ -583,8 +587,10 @@ class VoiceScrollService : Service(), Assistant.Controls {
         show(Phase.THINKING, "Thinking")
         commandExecutor.execute {
             val consoleId = AgentConsoleStore.start(command)
+            val config = EyeScrollSettings.llmConfig(this)
+            val recording = if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.RECORD_AI)) RequestRecording(command, heard, config) else null
             val outcome = try {
-                runAgent(command, otherTranscripts, earlier, sequence, consoleId)
+                runAgent(command, otherTranscripts, earlier, sequence, consoleId, config, recording)
             } catch (error: InterruptedException) {
                 null
             } catch (error: Exception) {
@@ -596,6 +602,12 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 AgentTask.Outcome(false, "Something went wrong. Check the Activity tab.")
             }
             AgentConsoleStore.finish(consoleId, outcome?.message ?: "Stopped")
+            if (recording != null) try {
+                AgentConsoleStore.setRecording(consoleId, Recordings.save(this, recording.toJson(outcome?.message ?: "Stopped", outcome?.success)))
+            } catch (error: IOException) {
+                Log.w(TAG, "Could not save the recording", error)
+                AgentConsoleStore.addReply(consoleId, "Recording", "Could not be saved: ${error.message}")
+            }
             mainHandler.post {
                 if (outcome == null || stopping || commandSequence.get() != sequence) return@post
                 busySequence.compareAndSet(sequence, NOT_BUSY)
@@ -622,7 +634,9 @@ class VoiceScrollService : Service(), Assistant.Controls {
         otherTranscripts: List<String>,
         earlier: List<String>,
         sequence: Long,
-        consoleId: Long
+        consoleId: Long,
+        config: EyeScrollSettings.LlmConfig,
+        recording: RequestRecording?
     ): AgentTask.Outcome? {
         val host = object : AgentHost {
             override fun isCurrent() = agentSessionIsCurrent(sequence)
@@ -630,26 +644,39 @@ class VoiceScrollService : Service(), Assistant.Controls {
             override fun hasFollowUps() = followUps.isNotEmpty()
             override fun screen() = ScrollAccessibilityService.captureScreenTree()
             override fun isAllowed(action: LlmCommandAgent.Action) = isAgentActionEnabled(action)
-            override fun perform(action: LlmCommandAgent.Action) = executeAgentAction(action)
+            override fun perform(action: LlmCommandAgent.Action, asTouch: Boolean) = executeAgentAction(action, asTouch)
             override fun showPlan(plan: List<PlanStep>) {
                 AgentConsoleStore.setPlan(consoleId, plan)
+                recording?.setPlan(plan)
                 mainHandler.post { if (isCurrent()) Assistant.update { it.copy(plan = plan) } }
             }
             override fun showProgress(step: Int, message: String) { progress(sequence, step, message) }
-            override fun showChecks(checks: List<Check>) = AgentConsoleStore.setChecks(consoleId, checks)
+            override fun showChecks(checks: List<Check>) {
+                AgentConsoleStore.setChecks(consoleId, checks)
+                recording?.setChecks(checks)
+            }
             override fun ask(step: Int, summary: String, reason: String) = askUser(sequence, step, summary, reason)
             override fun settle() = Thread.sleep(AFTER_ACTION_DELAY_MS)
-            override fun log(phase: String, text: String) = AgentConsoleStore.addReply(consoleId, phase, text)
+            override fun log(phase: String, text: String) {
+                AgentConsoleStore.addReply(consoleId, phase, text)
+                recording?.add(phase, text)
+            }
         }
         return AgentTask(
-            brain = LlmCommandAgent(EyeScrollSettings.llmConfig(this), host::log),
+            brain = LlmCommandAgent(
+                config,
+                // Recordings hold the whole call, so the reply is not logged there a second time.
+                onResponse = { phase, response -> AgentConsoleStore.addReply(consoleId, phase, response) },
+                onCall = { recording?.add(it) }
+            ),
             host = host,
             command = command,
             otherTranscripts = otherTranscripts,
             earlierRequests = earlier,
             installedApps = appsBySpokenName.values.map { it.displayName }.distinct(),
             askEveryStep = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.ASK_EVERY_STEP),
-            checkResult = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.CHECK_RESULT)
+            checkResult = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.CHECK_RESULT),
+            reviewEveryStep = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.REVIEW_EVERY_STEP)
         ).run()
     }
 
@@ -712,7 +739,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         return required.all { EyeScrollSettings.isCommandEnabled(this, it) }
     }
 
-    private fun executeAgentAction(action: LlmCommandAgent.Action): AgentHost.Result {
+    private fun executeAgentAction(action: LlmCommandAgent.Action, asTouch: Boolean): AgentHost.Result {
         return when (action.type) {
             "open_app" -> {
                 val app = appsBySpokenName[LaunchableAppCatalog.normalize(action.value)] ?: return AgentHost.Result.BLOCKED
@@ -726,7 +753,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
             }
             "click_node", "long_click_node", "set_text", "scroll_node", "drag_node" -> {
                 val operation = when (action.type) {
-                    "click_node" -> "click"
+                    "click_node" -> if (asTouch) "touch" else "click"
                     "long_click_node" -> "long_click"
                     "set_text" -> "set_text"
                     "scroll_node" -> "scroll"

@@ -11,13 +11,30 @@ internal interface SpeechDecoder : AutoCloseable {
 
 /** A second, more accurate transcriber that hears one request. Calls may come from the audio thread. */
 internal interface RequestTranscriber {
-    /** Latest interim transcript, or blank. */
+    /** Latest interim transcript, or blank. Holds the best result once [ended]. */
     val partial: String
+    /** True when it stopped by itself, for example at a pause. Later audio needs a new transcriber. */
+    val ended: Boolean get() = false
+    /** What happened inside, for recordings. */
+    val log: List<String> get() = emptyList()
     fun write(samples: ShortArray, count: Int)
-    /** Ends the audio. [onResult] gets the transcripts, best first; the list is empty on failure. */
+    /** Ends the audio. [onResult] gets the transcripts, best first; the list is empty when nothing was heard. */
     fun finish(onResult: (List<String>) -> Unit)
     fun cancel()
 }
+
+/** One request as each recognizer heard it. */
+internal data class Heard(
+    /** Every reading, best first. */
+    val transcripts: List<String>,
+    /** The better recognizer's last live text, which is what the user saw. */
+    val live: String = "",
+    /** The better recognizer's own final results. */
+    val finals: List<String> = emptyList(),
+    /** The open Vosk decoder's text. */
+    val fallback: String = "",
+    val log: List<String> = emptyList()
+)
 
 /**
  * Routes one microphone stream. The constrained decoder always listens, so the wake phrase and direct commands work
@@ -38,8 +55,8 @@ internal class UtteranceAssembler(
         fun onInterim(text: String)
         /** A direct command recognized during dictation. */
         fun onCommand(command: String)
-        /** An open request: transcripts from best to worst. */
-        fun onRequest(transcripts: List<String>)
+        /** An open request. */
+        fun onRequest(heard: Heard)
         fun onNothingHeard()
         /** The last [onWake] was a mistake and should have no lasting effect. */
         fun onFalseWake()
@@ -51,6 +68,14 @@ internal class UtteranceAssembler(
 
     private var open: SpeechDecoder? = null
     private var transcriber: RequestTranscriber? = null
+    /** Text from transcribers that already ended during this request. */
+    private var settledText = ""
+    private val transcriberLog = mutableListOf<String>()
+    private var transcribersOpened = 0
+    /** Chunks no transcriber has turned into text yet. */
+    private var unheardChunks = 0
+    /** Words Vosk had found when the last transcriber ended. More than that means the user went on speaking. */
+    private var wordsAtEnd = 0
     private var dictating = false
     private var wakeStreak = 0
     private val history = ArrayDeque<ShortArray>()
@@ -89,8 +114,13 @@ internal class UtteranceAssembler(
         // Replayed audio starts mid-word, which the decoder hears as a stray "the" or "uh".
         val openText = CommandMatcher.dropLeadingNoise(matcher.stripWake("$finishedText $partial"))
 
-        if (openText.isNotBlank() && transcriber == null) openTranscriber() else transcriber?.write(samples, count)
-        val betterText = transcriber?.partial?.let(matcher::stripWake).orEmpty()
+        unheardChunks++
+        transcriber?.write(samples, count)
+        settleEndedTranscriber(openText)
+        if (transcriber == null && wordCount(openText) > wordsAtEnd) openTranscriber()
+        val betterText = matcher.stripWake("$settledText ${transcriber?.partial.orEmpty()}")
+        // One word alone may just be the tail of the wake phrase.
+        val hasText = openText.isNotBlank() || wordCount(betterText) > 1
         val text = "$openText|$betterText"
         if (text != lastText) {
             lastText = text
@@ -107,11 +137,12 @@ internal class UtteranceAssembler(
         // Compare only once speech has settled: the open transcript is often revised at the end of an utterance.
         // In a noisy room the constrained decoder may miss the silence. Its partial counts only at the last moment,
         // because an unfinished "next reel" also looks like "next".
-        val requestEnded = openText.isNotBlank() && (quietChunks >= REQUEST_QUIET_CHUNKS || chunksSinceStart >= MAX_REQUEST_CHUNKS)
+        val requestEnded = hasText && (quietChunks >= REQUEST_QUIET_CHUNKS || chunksSinceStart >= MAX_REQUEST_CHUNKS)
         if (requestEnded && wakeInDoubt && !confirmsWake(constrained.partial())) return
+        val reference = betterText.ifBlank { openText }
         val command = when {
-            requestEnded -> matcher.arbitrate("$constrainedText ${matcher.stripWake(constrained.partial())}", openText)
-            quietChunks >= COMMAND_QUIET_CHUNKS -> matcher.arbitrate(constrainedText, openText)
+            requestEnded -> matcher.arbitrate("$constrainedText ${matcher.stripWake(constrained.partial())}", reference)
+            quietChunks >= COMMAND_QUIET_CHUNKS -> matcher.arbitrate(constrainedText, reference)
             else -> null
         }
         when {
@@ -119,8 +150,8 @@ internal class UtteranceAssembler(
                 end(cancelTranscriber = true)
                 listener.onCommand(command)
             }
-            requestEnded -> dispatch(openText)
-            openText.isBlank() && chunksSinceStart >= NO_SPEECH_CHUNKS -> {
+            requestEnded -> dispatch(openText, betterText)
+            !hasText && chunksSinceStart >= NO_SPEECH_CHUNKS -> {
                 end(cancelTranscriber = true)
                 listener.onNothingHeard()
             }
@@ -162,26 +193,54 @@ internal class UtteranceAssembler(
         finishedText = ""
         lastText = "|"
         constrainedText = ""
+        settledText = ""
+        transcriberLog.clear()
+        transcribersOpened = 0
+        wordsAtEnd = 0
         val decoder = open?.also { it.reset() } ?: newOpenDecoder().also { open = it }
         // The user may already be past the wake phrase, so replay the last moment of audio.
         history.takeLast(REPLAY_CHUNKS).forEach { decoder.accept(it, it.size) }
+        // Start it now, not at Vosk's first word: that can come seconds late, after the sentence is already over.
+        unheardChunks = REPLAY_CHUNKS
+        openTranscriber()
     }
 
     private fun openTranscriber() {
+        if (transcribersOpened >= MAX_TRANSCRIBERS) return
+        transcribersOpened++
         val created = newTranscriber() ?: return
         transcriber = created
-        history.takeLast(minOf(HISTORY_CHUNKS, chunksSinceStart + REPLAY_CHUNKS)).forEach { created.write(it, it.size) }
+        history.takeLast(minOf(HISTORY_CHUNKS, unheardChunks)).forEach { created.write(it, it.size) }
     }
 
-    private fun dispatch(openText: String) {
-        val better = transcriber
-        end(cancelTranscriber = false)
-        if (better == null) listener.onRequest(listOf(openText))
-        else better.finish { transcripts ->
-            val cleaned = transcripts.map(matcher::stripWake).filter { it.isNotBlank() }
-            listener.onRequest((cleaned + openText).distinct())
-        }
+    /** Keeps the text of a transcriber that stopped by itself, so that a pause does not lose half of the request. */
+    private fun settleEndedTranscriber(openText: String) {
+        val ended = transcriber?.takeIf { it.ended } ?: return
+        transcriber = null
+        transcriberLog += ended.log
+        if (ended.partial.isBlank()) return
+        settledText = "$settledText ${ended.partial}".trim()
+        wordsAtEnd = wordCount(openText)
+        unheardChunks = RESULT_DELAY_CHUNKS
     }
+
+    private fun dispatch(openText: String, betterText: String) {
+        val better = transcriber
+        val settled = settledText
+        val log = transcriberLog.toList()
+        fun deliver(finals: List<String>) {
+            val cleaned = finals.map { matcher.stripWake("$settled $it") }.filter { it.isNotBlank() }.distinct()
+            listener.onRequest(
+                Heard(CommandMatcher.rank(cleaned, betterText, openText), betterText, cleaned, openText, log + better?.log.orEmpty())
+            )
+        }
+        // A transcriber opened after a pause that heard nothing new has nothing to add.
+        val nothingNew = settled.isNotBlank() && better?.partial.isNullOrBlank()
+        end(cancelTranscriber = nothingNew)
+        if (better == null || nothingNew) deliver(emptyList()) else better.finish(::deliver)
+    }
+
+    private fun wordCount(text: String) = text.split(' ').count { it.isNotBlank() }
 
     private fun end(cancelTranscriber: Boolean) {
         if (cancelTranscriber) transcriber?.cancel()
@@ -203,8 +262,11 @@ internal class UtteranceAssembler(
     companion object {
         /** Everything below counts chunks of this length. */
         const val CHUNK_MS = 100
-        private const val HISTORY_CHUNKS = 15
+        private const val HISTORY_CHUNKS = 60
         private const val REPLAY_CHUNKS = 3
+        /** A result arrives this long after the audio it covers. */
+        private const val RESULT_DELAY_CHUNKS = 5
+        private const val MAX_TRANSCRIBERS = 4
         private const val WAKE_CHUNKS = 2
         private const val COMMAND_QUIET_CHUNKS = 7
         private const val REQUEST_QUIET_CHUNKS = 13

@@ -8,7 +8,7 @@ Build a Kotlin Android app that scrolls the foreground app vertically without to
 
 The first prototype used the front camera and MediaPipe Face Landmarker for double-blink detection. The user found camera tracking battery-heavy and reported two field issues: tracking sometimes stopped after reopening the app until the Accessibility service was toggled off/on, and blink detection often needed multiple attempts. The user requested a second version using microphone commands **“up”** and **“down”**. The first voice implementation used Android `SpeechRecognizer`, but the phone's mic privacy indicator repeatedly turned on and off.
 
-Voice commands are gated by a local wake state: say **“hey [agent name]”** to activate commands and **“bye [agent name]”** to pause them. The agent name is configurable and persisted. Both can be spoken alone; a wake phrase followed by a command in the same utterance is also supported. While paused, commands are ignored. Commands EyeScroll already understands are handled locally without LLM requests. Optional LLM mode is disabled by default and uses an OpenAI-compatible HTTPS chat-completions endpoint. For complex tasks it repeatedly sends the current accessibility tree and asks for one next action, then sends that action and its target context in a separate safety-review call. After the action runs, EyeScroll captures a fresh tree and asks for the next step. It sends no screenshots or microphone audio. Text needed for an explicitly requested form entry may also be sent. The API key is encrypted with Android Keystore. The microphone must remain active to detect the wake phrase; Vosk processes it on-device.
+Voice commands are gated by a local wake state: say **“hey [agent name]”** to activate commands and **“bye [agent name]”** to pause them. The agent name is configurable and persisted. Both can be spoken alone; a wake phrase followed by a command in the same utterance is also supported. While paused, commands are ignored. Commands EyeScroll already understands are handled locally without LLM requests. Optional LLM mode is disabled by default and uses an OpenAI-compatible HTTPS chat-completions endpoint. For complex tasks it repeatedly sends the current accessibility tree and asks for one next action, then sends risky actions and their target context in a separate safety-review call. After the action runs, EyeScroll captures a fresh tree and asks for the next step. It sends no screenshots or microphone audio. Text needed for an explicitly requested form entry may also be sent. The API key is encrypted with Android Keystore. The microphone must remain active to detect the wake phrase; Vosk processes it on-device.
 
 - Say **“down”** or **“next”**: finger swipe moves upward, advancing to the next feed/reel item.
 - Say **“up”** or **“previous”**: finger swipe moves downward, moving toward the previous item.
@@ -49,6 +49,16 @@ Reported on a POCO X6, HyperOS 3.0.302.0, Android 16: after a day or so the serv
 ## NOCA-style agent (December 2026)
 
 Taken from NOCA: a plan of outcomes, requirements fixed by the request, a ledger of facts, approvals for one exact action, an assessor whose evidence the controller verifies, and one correction for malformed replies. Left out because they do not fit a phone: sandboxes and virtual machines, parallel steps, browser and terminal tools, MCP servers, and tasks that survive a restart.
+
+## Misheard sentences and slow requests (30 December 2026)
+
+Reported with a 70 second screen recording of six attempts at “send this reel to pranjay”, and screenshots of “like this reel” taking 11 AI calls and about two minutes without liking it.
+
+- In three of six attempts the phone's recognizer had a better sentence on screen (“send this real to pranjay”), its final result came back empty, and the app submitted Vosk's guess (“send in israel to grandeur”).
+- The phone's recognizer was opened only at Vosk's first word, with the last 1.5 seconds of audio. Vosk's first word came up to 3 seconds late, so the start or all of the sentence was lost.
+- Three recognizer errors in a row switched it off until voice mode was restarted. It now rests for a minute.
+- The planner answered “done” together with the tap still to do. The tap was dropped, the final check failed, and the agent then tapped Like four times, which may have switched it on and off. Every tap also cost a review call.
+- Not verified on the phone: why the final result is empty, and whether Instagram reports the liked state as `selected`. Recordings (`phone_log`, and the “Step” events) answer both.
 
 ## Architecture
 

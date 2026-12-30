@@ -131,7 +131,8 @@ class MainActivity : ComponentActivity() {
                 val padding = PaddingValues(top = bars.calculateTopPadding() + 20.dp, bottom = bars.calculateBottomPadding() + 24.dp)
                 if (shown == Tab.ACTIVITY) {
                     val sessions by AgentConsoleStore.feed.collectAsStateWithLifecycle()
-                    ActivityScreen(sessions, AgentConsoleStore::clear, padding)
+                    val recordings by Recordings.count.collectAsStateWithLifecycle()
+                    ActivityScreen(sessions, recordings, AgentConsoleStore::clear, ::shareRecording, ::confirmDeleteRecordings, padding)
                 } else Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(padding)) {
                     if (shown == Tab.HOME) HomeScreen(
                         state, level, agentName, llmEnabled, setup.copy(accessibilityConnected = connected, reconnecting = reconnecting),
@@ -165,7 +166,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun shareRecording(name: String?) {
+        val intent = Recordings.shareIntent(this, name)
+        if (intent == null) say("That recording is gone") else startActivity(intent)
+    }
+
+    private fun confirmDeleteRecordings() {
+        question = Question("Delete all recordings?", "This removes the JSON files from this phone. Copies you shared stay where you sent them.", "Delete") {
+            Recordings.deleteAll(this)
+            AgentConsoleStore.forgetRecordings()
+        }
+    }
+
     private fun refresh() {
+        Recordings.refresh(this)
         agentName = EyeScrollSettings.agentName(this).split(' ').joinToString(" ") { it.replaceFirstChar(Char::titlecase) }
         llmEnabled = EyeScrollSettings.isLlmEnabled(this)
         setup = Setup(
@@ -201,7 +215,7 @@ class MainActivity : ComponentActivity() {
         if (preferences.getBoolean(LLM_DATA_DISCLOSURE_ACCEPTED, false)) return applyLlm(true)
         question = Question(
             "Share requests with your AI provider?",
-            "For full-sentence requests, EyeScroll sends what it heard (including alternative transcriptions, additions, and your last three requests with their results), and a description of the current screen: visible labels, element types, coordinates and hierarchy. It goes to the HTTPS provider you configured. Each planned action is sent again for review, along with any text you ask it to type. Notes from earlier screens in the same request, and the final screen, are sent to check the result. Audio and screenshots are never sent. The provider may keep this data under its own policy.",
+            "For full-sentence requests, EyeScroll sends what it heard (including alternative transcriptions, additions, and your last three requests with their results), and a description of the current screen: visible labels, element types, coordinates and hierarchy. It goes to the HTTPS provider you configured. Planned actions with a lasting effect, such as sending or paying, are sent again for review. Text you ask it to type is sent too. Notes from earlier screens in the same request, and the final screen, are sent to check the result. Audio and screenshots are never sent. The provider may keep this data under its own policy.",
             "Turn on AI mode"
         ) {
             preferences.edit().putBoolean(LLM_DATA_DISCLOSURE_ACCEPTED, true).apply()
