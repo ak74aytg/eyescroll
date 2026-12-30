@@ -65,6 +65,7 @@ class VoiceUnderstandingTest {
             override fun onInterim(text: String) { events += "interim:$text" }
             override fun onCommand(command: String) { events += "command:$command" }
             override fun onRequest(heard: Heard) { events += "request:${heard.transcripts}" }
+            override fun onPause(text: String, fallback: String) { events += "pause:$text" }
             override fun onNothingHeard() { events += "nothing" }
             override fun onFalseWake() { events += "false wake" }
         })
@@ -176,5 +177,21 @@ class VoiceUnderstandingTest {
     @Test fun `a stray guess does not become a command`() {
         assertEquals(false, CommandMatcher.isPlausibleReading("next reel", "like this reel"))
         assertEquals(true, CommandMatcher.isPlausibleReading("open instagram", "open in stock ram"))
+    }
+
+    @Test fun `reports a pause once, well before the request ends`() {
+        val talk = Script(*Array(3) { "" to false }, *Array(60) { "like this reel" to false })
+        run(12, waking(60), talk)
+        assertEquals(listOf("wake", "interim:like this reel", "pause:like this reel"), events)
+        events.clear()
+        run(40, waking(60), Script(*Array(3) { "" to false }, *Array(60) { "like this reel" to false }))
+        assertEquals(1, events.count { it.startsWith("pause") })
+        assertEquals("request:[like this reel]", events.last())
+    }
+
+    @Test fun `does not report a pause for a direct command or an unconfirmed wake phrase`() {
+        run(12, Script("hey bobby" to false, "hey bobby" to false, *Array(40) { "hey bobby open instagram" to false }), Script(*Array(3) { "" to false }, *Array(40) { "deepen intern gram" to false }))
+        run(12, Script("hey bobby" to false, "hey bobby" to false, *Array(40) { "[unk]" to false }), Script(*Array(3) { "" to false }, *Array(40) { "keys on the table" to false }))
+        assertEquals(emptyList<String>(), events.filter { it.startsWith("pause") })
     }
 }

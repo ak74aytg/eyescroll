@@ -27,6 +27,7 @@ Connect an OpenAI-compatible provider in Settings, then turn on **AI mode**. Say
 - When a step is not clearly something you asked for, the box asks. Tap **Allow**, or say “hey [name], yes”.
 - For requests with more than one part, the box shows a short plan and ticks it off.
 - Before saying “done”, EyeScroll compares the final screen with what you asked. If it can't confirm the result, it keeps working, then tells you what it couldn't confirm. Turn this off with **Double-check results**.
+- The AI starts planning at the first short pause (0.6 seconds), while EyeScroll still waits to see if you go on. Nothing is tapped before the request is final. If you go on speaking, that plan is dropped, which costs an extra AI call. Turn it off with **Plan while you finish speaking**.
 - Steps that could do harm (sending, sharing, paying, deleting, unlabeled buttons, anything in payment or settings screens) get a second AI review first. Turn on **Review every step** to do this for all of them; each review adds a few seconds.
 - Turn on **Ask before every step** to approve each tap, swipe and text entry yourself.
 - Direct commands such as “down” still work without the wake phrase after the first “hey [name]”, and never go to the provider.
@@ -37,7 +38,7 @@ The microphone remains active while voice scrolling is running so EyeScroll can 
 
 To find out why a request was slow or went wrong, turn on **Settings → Record AI calls** and repeat it. Each request is saved as one JSON file. In **Activity**, tap **Share JSON** on a request, or **Share all**.
 
-A file contains what each recognizer heard, every message to and from the provider with its duration, and what each step changed on screen. It contains text that was on your screen, such as names and messages, so check it before you share it. It never contains audio, screenshots or your API key. The newest 50 are kept until you delete them.
+A file contains what each recognizer heard, every message to and from the provider with its duration, and what each step changed on screen. It contains text that was on your screen, such as names and messages, so check it before you share it. Calls marked “early” were made while you were still speaking, so their `at_ms` is negative. It never contains audio, screenshots or your API key. The newest 50 are kept until you delete them.
 
 ## Bluetooth headphones
 
@@ -73,7 +74,7 @@ The grant survives restarts and updates, but not uninstalling. It allows changin
 - `VoiceModelInstaller` downloads and safely extracts the chosen English Vosk model to app-private storage on first use.
 - `PrivacyPolicyActivity` presents the in-app privacy policy.
 - `EyeScrollSettings` persists command switches, assistant name, provider endpoint/model, and an Android Keystore-encrypted API key.
-- `AgentTask` runs one AI request: plan, act, and check. Its design follows [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), scaled down to a phone. It keeps the plan, the requirements and the facts seen on earlier screens, and accepts “done” only when the tapped switch visibly flipped or the final check cites evidence that really exists. No NOCA code is used.
+- `AgentTask` runs one AI request: plan, act, and check. Its design follows [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), scaled down to a phone. The model can name follow-up taps by their label; `AgentTask` runs them without another call if exactly one control has that label and the step is not risky. `EarlyPlan` is a first decision made before the request is final. It keeps the plan, the requirements and the facts seen on earlier screens, and accepts “done” only when the tapped switch visibly flipped or the final check cites evidence that really exists. No NOCA code is used.
 - `LlmCommandAgent` makes the model calls: the next action from a fresh accessibility tree, a separate review of risky actions, and the final check. It asks models that support it for low reasoning effort. A malformed reply gets one correction.
 - `StepSafety` decides on the phone which steps need a review, and compares the screens before and after a step, so the agent knows what a tap did and never taps a switch back off.
 - `Recordings` saves and shares the optional JSON recordings.

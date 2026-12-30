@@ -60,6 +60,12 @@ Reported with a 70 second screen recording of six attempts at “send this reel 
 - The planner answered “done” together with the tap still to do. The tap was dropped, the final check failed, and the agent then tapped Like four times, which may have switched it on and off. Every tap also cost a review call.
 - Not verified on the phone: why the final result is empty, and whether Instagram reports the liked state as `selected`. Recordings (`phone_log`, and the “Step” events) answer both.
 
+## Speed compared with OpenAI's Skydive (30 December 2026)
+
+The user compared EyeScroll with Skydive. Joyride, an unofficial Android port, shows how that works: one WebRTC session to a private ChatGPT endpoint, with live audio and screen video going in and commands coming out. EyeScroll sends a separate request per decision and needs the finished sentence first. No public Skydive API was found.
+
+The user chose to speed up the current design first: planning at the first pause, follow-up steps named by label, shorter replies, a connection opened at the wake phrase, and waiting for the screen to settle (0.4 seconds or more) instead of a fixed 0.85 seconds. Step times have not been measured on the phone; recordings show them. A separate live mode with an official realtime API is the next option. It would send live audio and screen images to the provider.
+
 ## Architecture
 
 The lists below predate the Compose UI in places. The README's Implementation section is current.

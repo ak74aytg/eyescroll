@@ -2,6 +2,9 @@ package com.eyescroll
 
 import org.json.JSONException
 import java.io.IOException
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Future
 
 /** One outcome on the way to finishing a request, such as "Open the chat with Priya". */
 internal data class PlanStep(val goal: String, val state: State) {
@@ -48,9 +51,38 @@ internal interface AgentHost {
     fun showProgress(step: Int, message: String)
     fun showChecks(checks: List<Check>)
     fun ask(step: Int, summary: String, reason: String): Boolean
-    /** Waits for the screen to settle after an action. */
-    fun settle()
+    /** Waits for the screen to settle after an action and returns it. [before] is what it looked like before. */
+    fun settle(before: ScrollAccessibilityService.Companion.ScreenSnapshot): ScrollAccessibilityService.Companion.ScreenSnapshot
+    /** Waits a moment for something to appear. */
+    fun pause()
     fun log(phase: String, text: String)
+}
+
+/**
+ * The first decision for a request, asked for while the user may still be speaking. Making it has no effect on the phone.
+ * It counts only if the final request turned out to be exactly [command] and the screen is still the same.
+ */
+internal class EarlyPlan(val command: String, private val result: Future<First>) {
+    class First(
+        val screen: ScrollAccessibilityService.Companion.ScreenSnapshot, val step: LlmCommandAgent.Step,
+        /** Set when the step needed a review. */
+        val review: LlmCommandAgent.Review?
+    )
+
+    /** Waits for the decision. Null when it failed; the task then simply asks again. */
+    fun await(): First? = try { result.get() } catch (_: ExecutionException) { null } catch (_: CancellationException) { null }
+
+    companion object {
+        fun make(
+            brain: AgentBrain, command: String, context: LlmCommandAgent.RequestContext,
+            screen: ScrollAccessibilityService.Companion.ScreenSnapshot, installedApps: List<String>, reviewEveryStep: Boolean
+        ): First {
+            val memory = AgentMemory()
+            val step = brain.nextStep(command, context, screen, memory, installedApps)
+            val risky = step.action != null && (reviewEveryStep || StepRisk.needsReview(step.action, screen))
+            return First(screen, step, if (risky) brain.review(command, context, step.action!!, screen, memory) else null)
+        }
+    }
 }
 
 /** What a task remembers between steps, because each step only sees the screen as it is now. */
@@ -95,7 +127,8 @@ internal class AgentTask(
     private val askEveryStep: Boolean,
     private val checkResult: Boolean,
     /** Off: only steps that [StepRisk] finds risky get the separate review. */
-    private val reviewEveryStep: Boolean
+    private val reviewEveryStep: Boolean,
+    private val early: EarlyPlan? = null
 ) {
     class Outcome(val success: Boolean, val message: String)
 
@@ -123,14 +156,19 @@ internal class AgentTask(
     /** Returns null when the task was cancelled. */
     fun run(): Outcome? {
         var requirementsOpen = true
-        for (number in 1..MAX_STEPS) {
+        for (turn in 1..MAX_STEPS) {
+            val number = ++steps
             if (!host.isCurrent()) return null
             val added = host.takeFollowUps()
             if (added.isNotEmpty()) requirementsOpen = true
             additions += added
             val context = LlmCommandAgent.RequestContext(otherTranscripts, additions.toList(), earlierRequests)
             val screen = host.screen()
-            val step = brain.nextStep(command, context, screen, memory, installedApps)
+            val first = if (turn == 1 && added.isEmpty()) early?.await()?.takeUnless {
+                it.screen.nodes.isEmpty() || ScreenChange.between(it.screen, screen, "").happened
+            } else null
+            if (!host.isCurrent()) return null
+            val step = first?.step ?: brain.nextStep(command, context, screen, memory, installedApps)
             if (!host.isCurrent()) return null
             if (requirementsOpen) {
                 // A plan without requirements is still checked, against the user's own words.
@@ -168,7 +206,7 @@ internal class AgentTask(
             }
             host.showProgress(number, step.summary)
             val risky = reviewEveryStep || StepRisk.needsReview(action, screen)
-            val review = if (risky) brain.review(command, context, action, screen, memory) else LlmCommandAgent.Review(true, "")
+            val review = if (risky) first?.review ?: brain.review(command, context, action, screen, memory) else LlmCommandAgent.Review(true, "")
             if (!host.isCurrent()) return null
             if (!review.safe || (askEveryStep && action.type !in READING_ACTIONS)) {
                 val reason = if (review.safe) "You asked me to check each step with you." else review.reason
@@ -178,30 +216,21 @@ internal class AgentTask(
                 host.log("Your answer", if (allowed) "Allowed" else "Not allowed")
                 if (!allowed) return Outcome(false, "Stopped before: ${step.summary.take(100)}")
             }
-            when (host.perform(action, asTouch = ignored != null)) {
+            when (perform(number, step.summary, action, screen, asTouch = ignored != null)) {
                 AgentHost.Result.BLOCKED -> return Outcome(false, "Android blocked: ${step.summary.take(100)}")
-                AgentHost.Result.STALE -> { memory.history.add("$number: target changed; inspect the new screen"); continue }
+                AgentHost.Result.STALE -> continue
                 AgentHost.Result.DONE -> Unit
             }
-            memory.performed.add(number)
-            if (action.type == "wait") {
-                memory.history.add("$number: waited")
-                continue
-            }
-            host.settle()
-            val change = ScreenChange.between(screen, host.screen(), action.nodeId)
-            last = Performed(action, change, screen.node(action.nodeId))
+            if (action.type == "wait") continue
             if (ignored != null) lastTouch = action
-            // Typed text is kept out of the tree, so its arrival cannot be seen there.
-            val effect = if (action.type == "set_text") "text entered" else change.text
-            memory.history.add("$number: ${step.summary.take(100)} (${action.type}) → $effect")
-            host.log("Step $number", "${action.type}: $effect")
-
-            if (!step.done) continue
+            val finishedNext = step.next.all { runPlanned(it) }
+            if (!step.done || !finishedNext) continue
+            val change = last!!.change
             if (!host.isCurrent()) return null
             if (host.hasFollowUps()) continue
-            // The tapped switch itself changed, and that was all the user asked for: no need to ask the model again.
-            if (change.onTarget && !risky && memory.requirements.size == 1 && memory.plan.size <= 1) {
+            // One tap, and the tapped switch itself changed: no need to ask the model again. After several steps the last
+            // one says too little: choosing a contact, for example, also only selects it.
+            if (change.onTarget && !risky && memory.performed.size == 1 && memory.requirements.size == 1 && memory.plan.size <= 1) {
                 host.showChecks(memory.requirements.map { Check(it, Check.Status.SATISFIED, "") })
                 return finished(message)
             }
@@ -210,6 +239,64 @@ internal class AgentTask(
             return end.outcome
         }
         return Outcome(false, "Paused after $MAX_STEPS steps to avoid a loop")
+    }
+
+    private var steps = 0
+
+    /** Runs one action and notes what it changed. */
+    private fun perform(
+        number: Int, summary: String, action: LlmCommandAgent.Action,
+        screen: ScrollAccessibilityService.Companion.ScreenSnapshot, asTouch: Boolean
+    ): AgentHost.Result {
+        val result = host.perform(action, asTouch)
+        if (result == AgentHost.Result.STALE) memory.history.add("$number: target changed; inspect the new screen")
+        if (result != AgentHost.Result.DONE) return result
+        memory.performed.add(number)
+        if (action.type == "wait") {
+            memory.history.add("$number: waited")
+            return result
+        }
+        val change = ScreenChange.between(screen, host.settle(screen), action.nodeId)
+        last = Performed(action, change, screen.node(action.nodeId))
+        // Typed text is kept out of the tree, so its arrival cannot be seen there.
+        val effect = if (action.type == "set_text") "text entered" else change.text
+        memory.history.add("$number: ${summary.take(100)} (${action.type}) → $effect")
+        host.log("Step $number", "${action.type}: $effect")
+        return result
+    }
+
+    /**
+     * Runs a step the model named before seeing its screen. False hands back to the model: when the control is not
+     * there or not unique, when the step is risky, and when the user wants to be involved in every step.
+     */
+    private fun runPlanned(planned: LlmCommandAgent.Planned): Boolean {
+        if (askEveryStep || reviewEveryStep) return false
+        var screen = host.screen()
+        var target = screen.resolve(planned)
+        var looks = 1
+        while (target == null && looks++ < MAX_LOOKS && host.isCurrent()) {
+            host.pause()
+            screen = host.screen()
+            target = screen.resolve(planned)
+        }
+        if (!host.isCurrent() || host.hasFollowUps()) return false
+        val action = target?.let { LlmCommandAgent.Action(planned.type, nodeId = it.id, signature = it.signature, value = planned.value) }
+        val problem = when {
+            action == null -> "is not on the screen exactly once"
+            StepRisk.needsReview(action, screen) -> "needs a decision on the real screen"
+            !host.isAllowed(action) -> "is turned off in Settings"
+            // The same control again would undo the step before.
+            last?.isRepeatedBy(action, screen) == true -> "was just used"
+            else -> null
+        }
+        if (problem != null || action == null) {
+            host.log("Planned step", "“${planned.label}” $problem, so I ask again")
+            return false
+        }
+        val number = ++steps
+        val summary = if (action.type == "set_text") "Typing into “${planned.label}”" else "Tapping “${planned.label}”"
+        host.showProgress(number, summary)
+        return perform(number, summary, action, screen, asTouch = false) == AgentHost.Result.DONE
     }
 
     /** The last action that was sent as a real touch, because the first try changed nothing. */
@@ -275,6 +362,8 @@ internal class AgentTask(
 
     private companion object {
         const val MAX_STEPS = 30
+        /** How often to look for a planned control before asking the model again. */
+        const val MAX_LOOKS = 5
         const val MAX_REQUIREMENTS = 8
         /** Failed final checks that send the agent back to work. The next one ends the task as unconfirmed. */
         const val MAX_FAILED_CHECKS = 1

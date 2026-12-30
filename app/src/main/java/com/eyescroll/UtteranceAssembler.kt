@@ -55,6 +55,8 @@ internal class UtteranceAssembler(
         fun onInterim(text: String)
         /** A direct command recognized during dictation. */
         fun onCommand(command: String)
+        /** The user paused after something that looks like an open request. It may go on, so nothing may be done yet. */
+        fun onPause(text: String, fallback: String) = Unit
         /** An open request. */
         fun onRequest(heard: Heard)
         fun onNothingHeard()
@@ -140,8 +142,12 @@ internal class UtteranceAssembler(
         val requestEnded = hasText && (quietChunks >= REQUEST_QUIET_CHUNKS || chunksSinceStart >= MAX_REQUEST_CHUNKS)
         if (requestEnded && wakeInDoubt && !confirmsWake(constrained.partial())) return
         val reference = betterText.ifBlank { openText }
+        val constrainedSoFar = { "$constrainedText ${matcher.stripWake(constrained.partial())}" }
+        if (!requestEnded && hasText && quietChunks == PAUSE_CHUNKS && wakeIsCertain() &&
+            matcher.arbitrate(constrainedSoFar(), reference) == null
+        ) listener.onPause(reference, openText)
         val command = when {
-            requestEnded -> matcher.arbitrate("$constrainedText ${matcher.stripWake(constrained.partial())}", reference)
+            requestEnded -> matcher.arbitrate(constrainedSoFar(), reference)
             quietChunks >= COMMAND_QUIET_CHUNKS -> matcher.arbitrate(constrainedText, reference)
             else -> null
         }
@@ -174,6 +180,9 @@ internal class UtteranceAssembler(
             listener.onWake()
         }
     }
+
+    private fun wakeIsCertain() =
+        !wakeInDoubt || LaunchableAppCatalog.normalize(constrained.partial()).contains(matcher.wakePhrase)
 
     /** Other talk can sound like the wake phrase for a moment. If so, drop it: it must never reach the LLM. */
     private fun confirmsWake(constrainedResult: String): Boolean {
@@ -268,6 +277,7 @@ internal class UtteranceAssembler(
         private const val RESULT_DELAY_CHUNKS = 5
         private const val MAX_TRANSCRIBERS = 4
         private const val WAKE_CHUNKS = 2
+        private const val PAUSE_CHUNKS = 6
         private const val COMMAND_QUIET_CHUNKS = 7
         private const val REQUEST_QUIET_CHUNKS = 13
         private const val NO_SPEECH_CHUNKS = 100

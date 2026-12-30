@@ -67,7 +67,8 @@ class AgentTaskTest {
         override fun showProgress(step: Int, message: String) = Unit
         override fun showChecks(checks: List<Check>) { this.checks = checks }
         override fun ask(step: Int, summary: String, reason: String): Boolean { questions++; return allow }
-        override fun settle() = Unit
+        override fun settle(before: ScreenSnapshot) = screen()
+        override fun pause() { screens.removeFirstOrNull() }
         override fun log(phase: String, text: String) = Unit
     }
 
@@ -257,7 +258,7 @@ class AgentTaskTest {
     @Test fun `the same id on a new screen is a different control`() {
         val open = """{"requirements":["Pranjay is chosen"],"summary":"Opening","action":{"type":"click_node","node_id":"0.1"}}"""
         val choose = """{"done":true,"summary":"Chose Pranjay","action":{"type":"click_node","node_id":"0.1"}}"""
-        val agent = Scripted(open, choose)
+        val agent = Scripted(open, choose, """{"requirements":[{"id":1,"status":"satisfied","reason":"selected","evidence":["node:0.1"]}]}""")
         fun sheet(chosen: Boolean) = ScreenSnapshot("com.instagram.android", 576, 1280, listOf(node, button("Pranjay", chosen)))
         val host = Host().apply { screens += listOf(reel(false), sheet(false), sheet(true)) }
         val outcome = runWith(agent, host)
@@ -351,5 +352,87 @@ class AgentTaskTest {
         assertTrue(sent(first).clipData!!.getItemAt(0).uri.toString().endsWith(first))
         Recordings.deleteAll(context)
         assertEquals(0, Recordings.count.value)
+    }
+
+    private fun sheet(vararg nodes: ScreenNode) = ScreenSnapshot("com.instagram.android", 576, 1280, listOf(node, *nodes))
+    private val searchField = button("Search", id = "0.3").copy(editable = true)
+    private val openSheet = """{"summary":"Opening","action":{"type":"click_node","node_id":"0.1"},
+        "next":[{"type":"set_text","label":"Search","value":"Pranjay"},{"type":"click_node","label":"Pranjay"},{"type":"click_node","label":"Send"}]}"""
+
+    @Test fun `runs the steps it was told in advance but asks again before sending`() {
+        val send = """{"done":true,"summary":"Sent the reel to Pranjay","action":{"type":"click_node","node_id":"0.5"}}"""
+        val agent = Scripted(
+            openSheet, send, """{"safe":true,"reason":"asked for"}""",
+            """{"requirements":[{"id":1,"status":"satisfied","reason":"sheet closed after Send","evidence":["step:4"]}]}"""
+        )
+        val contact = button("Pranjay", id = "0.4")
+        val sendButton = button("Send", id = "0.5")
+        val host = Host().apply {
+            screens += listOf(reel(false), sheet(searchField), sheet(searchField, contact), sheet(searchField, contact.copy(selected = true), sendButton), reel(false))
+        }
+        val outcome = runWith(agent, host)
+        assertTrue(outcome.message, outcome.success)
+        assertEquals(listOf("0.1", "0.3", "0.4", "0.5"), host.performed.map { it.nodeId })
+        assertEquals("Pranjay", host.performed[1].value)
+        assertEquals("plan, plan the send, review, check", 4, agent.sent.size)
+    }
+
+    @Test fun `a planned step needs exactly one matching control`() {
+        fun find(type: String, label: String, vararg nodes: ScreenNode) = sheet(*nodes).resolve(LlmCommandAgent.Planned(type, label))?.id
+        val row = button("", id = "0.4")
+        val name = button("Pranjay", id = "0.4.0").copy(clickable = false, parentId = "0.4")
+        assertEquals("0.4", find("click_node", "pranjay", row, name))
+        assertNull(find("click_node", "Pranjay", button("Pranjay", id = "0.4"), button("Pranjay", id = "0.5")))
+        assertNull(find("click_node", "Pranjay", button("Pranjay Sharma")))
+        assertEquals("0.3", find("set_text", "Search", searchField))
+        assertNull("never types into some other field", find("set_text", "Search", searchField.copy(label = "Write a message")))
+        assertNull(find("drag_node", "Search", searchField))
+    }
+
+    @Test fun `asks again when a planned control never appears`() {
+        val agent = Scripted(openSheet, """{"done":true,"achieved":false,"summary":"I can't find Pranjay"}""")
+        val host = Host().apply { screens += listOf(reel(false)) + List(12) { sheet(button("Create story")) } }
+        assertEquals("I can't find Pranjay", runWith(agent, host).message)
+        assertEquals(1, host.performed.size)
+        assertEquals(2, agent.sent.size)
+    }
+
+    private fun early(agent: LlmCommandAgent, screen: ScreenSnapshot) = EarlyPlan(
+        "like this reel",
+        java.util.concurrent.FutureTask { EarlyPlan.make(agent, "like this reel", RequestContext(), screen, emptyList(), false) }.apply { run() }
+    )
+    private fun runEarly(agent: LlmCommandAgent, host: Host, plan: EarlyPlan) =
+        AgentTask(agent, host, "like this reel", emptyList(), emptyList(), emptyList(), false, true, false, plan).run()!!
+
+    @Test fun `uses the plan made while the user was still speaking`() {
+        val agent = Scripted(finishingTap)
+        val host = Host().apply { screens += listOf(reel(false), reel(true)) }
+        val plan = early(agent, reel(false))
+        assertTrue("planning touches nothing", host.performed.isEmpty())
+        assertTrue(runEarly(agent, host, plan).success)
+        assertEquals(1, agent.sent.size)
+        assertEquals(1, host.performed.size)
+    }
+
+    @Test fun `plans again when the screen changed meanwhile or the early plan failed`() {
+        val agent = Scripted(finishingTap, finishingTap)
+        val host = Host().apply { screens += listOf(reel(false), reel(true)) }
+        assertTrue(runEarly(agent, host, early(agent, sheet(button("Home")))).success)
+        assertEquals(2, agent.sent.size)
+        val broken = Scripted("no", "still no", finishingTap)
+        assertTrue(runEarly(broken, Host().apply { screens += listOf(reel(false), reel(true)) }, early(broken, reel(false))).success)
+    }
+
+    @Test fun `moves on as soon as the screen has reacted and stopped moving`() {
+        fun waitFor(vararg after: ScreenSnapshot): Long {
+            val shown = ArrayDeque(after.toList())
+            var slept = 0L
+            awaitSettled(reel(false), { if (shown.size > 1) shown.removeFirst() else shown.first() }, { slept += it })
+            return slept
+        }
+        assertEquals(400L, waitFor(reel(true)))
+        assertEquals("gives a silent app time", 850L, waitFor(reel(false)))
+        assertEquals("waits out an animation", 700L, waitFor(sheet(button("A")), sheet(button("A", id = "0.2")), sheet(button("A", id = "0.3"))))
+        assertEquals("but not forever", 1_150L, waitFor(*Array(20) { sheet(button("A", id = "0.$it")) }))
     }
 }

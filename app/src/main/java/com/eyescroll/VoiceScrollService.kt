@@ -22,6 +22,7 @@ import org.vosk.Model
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -235,6 +236,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
             Assistant.update { it.copy(heard = command, heardIsFinal = true) }
             if (!runKnownCommand(command)) understandRequest(Heard(listOf(command)))
         }
+        override fun onPause(text: String, fallback: String) = onMain { planEarly(text, fallback) }
         override fun onRequest(heard: Heard) = onMain {
             stopListening()
             understandRequest(heard)
@@ -318,6 +320,42 @@ class VoiceScrollService : Service(), Assistant.Controls {
         }
     }
 
+    /** Buffers what an early plan sends and receives until the request it belongs to has a place for it. */
+    private class EarlyLog {
+        private val calls = mutableListOf<LlmCommandAgent.Call>()
+        private var sink: ((LlmCommandAgent.Call) -> Unit)? = null
+
+        @Synchronized fun add(call: LlmCommandAgent.Call) { sink?.invoke(call) ?: calls.add(call) }
+        @Synchronized fun attach(target: (LlmCommandAgent.Call) -> Unit) {
+            sink = target
+            calls.forEach(target)
+            calls.clear()
+        }
+    }
+
+    /** Plans for the request being dictated, newest last. Belongs to the main thread. */
+    private val earlyPlans = mutableListOf<Pair<EarlyPlan, EarlyLog>>()
+
+    /** Asks for the first step while the user may still be speaking. Nothing is done with it before the request is final. */
+    private fun planEarly(text: String, fallback: String) {
+        if (!dictating || isBusy || earlyPlans.size >= MAX_EARLY_PLANS || !EyeScrollSettings.isLlmEnabled(this) ||
+            !EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.EARLY_PLAN) || !ScrollAccessibilityService.isConnected()
+        ) return
+        // One word is rarely a request, and direct commands never go to the provider.
+        if (' ' !in text.trim() || matcher.resolve(text) != null || earlyPlans.any { it.first.command == text }) return
+        val log = EarlyLog()
+        val context = LlmCommandAgent.RequestContext(listOf(fallback).filter { it.isNotBlank() && it != text }, emptyList(), earlierRequests.toList())
+        val apps = installedApps()
+        val reviewAll = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.REVIEW_EVERY_STEP)
+        val result = commandExecutor.submit(Callable {
+            val brain = LlmCommandAgent(EyeScrollSettings.llmConfig(this), onCall = log::add)
+            EarlyPlan.make(brain, text, context, ScrollAccessibilityService.captureScreenTree(), apps, reviewAll)
+        })
+        earlyPlans += EarlyPlan(text, result) to log
+    }
+
+    private fun installedApps() = appsBySpokenName.values.map { it.displayName }.distinct()
+
     private fun wake(alreadyDictating: Boolean = false) {
         commandModeEnabled = true
         if (!EyeScrollSettings.isLlmEnabled(this)) {
@@ -328,6 +366,8 @@ class VoiceScrollService : Service(), Assistant.Controls {
         setStatus("${agentDisplayName()} is listening · say your request")
         replies.stop()
         dictating = true
+        earlyPlans.clear()
+        commandExecutor.execute { LlmCommandAgent(EyeScrollSettings.llmConfig(this)).warmUp() }
         if (!alreadyDictating) assembler?.startDictation()
         if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.QUIET_MEDIA)) quietMedia()
         Assistant.update { it.copy(heard = "", heardIsFinal = false) }
@@ -430,6 +470,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
 
     private fun rest() {
         mainHandler.removeCallbacks(settle)
+        earlyPlans.clear()
         if (stopping || engine == null) return
         val phase = if (commandModeEnabled) Phase.READY else Phase.SLEEPING
         Assistant.update { it.copy(phase = phase, message = "", step = 0, plan = emptyList(), floating = false) }
@@ -582,6 +623,8 @@ class VoiceScrollService : Service(), Assistant.Controls {
         followUps.clear()
         answers.clear()
         val earlier = earlierRequests.toList()
+        val plans = earlyPlans.toList()
+        earlyPlans.clear()
         setStatus("Planning command with your configured LLM")
         Assistant.update { it.copy(plan = emptyList()) }
         show(Phase.THINKING, "Thinking")
@@ -589,8 +632,16 @@ class VoiceScrollService : Service(), Assistant.Controls {
             val consoleId = AgentConsoleStore.start(command)
             val config = EyeScrollSettings.llmConfig(this)
             val recording = if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.RECORD_AI)) RequestRecording(command, heard, config) else null
+            val early = plans.lastOrNull { it.first.command == command }
+            plans.forEach { plan ->
+                val suffix = if (plan === early) " (early)" else " (early, not used)"
+                plan.second.attach { call ->
+                    recording?.add(call.renamed(call.phase + suffix))
+                    call.response?.let { AgentConsoleStore.addReply(consoleId, call.phase + suffix, it) }
+                }
+            }
             val outcome = try {
-                runAgent(command, otherTranscripts, earlier, sequence, consoleId, config, recording)
+                runAgent(command, otherTranscripts, earlier, sequence, consoleId, config, recording, early?.first)
             } catch (error: InterruptedException) {
                 null
             } catch (error: Exception) {
@@ -636,7 +687,8 @@ class VoiceScrollService : Service(), Assistant.Controls {
         sequence: Long,
         consoleId: Long,
         config: EyeScrollSettings.LlmConfig,
-        recording: RequestRecording?
+        recording: RequestRecording?,
+        early: EarlyPlan?
     ): AgentTask.Outcome? {
         val host = object : AgentHost {
             override fun isCurrent() = agentSessionIsCurrent(sequence)
@@ -656,7 +708,9 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 recording?.setChecks(checks)
             }
             override fun ask(step: Int, summary: String, reason: String) = askUser(sequence, step, summary, reason)
-            override fun settle() = Thread.sleep(AFTER_ACTION_DELAY_MS)
+            override fun settle(before: ScrollAccessibilityService.Companion.ScreenSnapshot) =
+                awaitSettled(before, ScrollAccessibilityService::captureScreenTree, Thread::sleep)
+            override fun pause() = Thread.sleep(LOOK_AGAIN_MS)
             override fun log(phase: String, text: String) {
                 AgentConsoleStore.addReply(consoleId, phase, text)
                 recording?.add(phase, text)
@@ -673,10 +727,11 @@ class VoiceScrollService : Service(), Assistant.Controls {
             command = command,
             otherTranscripts = otherTranscripts,
             earlierRequests = earlier,
-            installedApps = appsBySpokenName.values.map { it.displayName }.distinct(),
+            installedApps = installedApps(),
             askEveryStep = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.ASK_EVERY_STEP),
             checkResult = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.CHECK_RESULT),
-            reviewEveryStep = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.REVIEW_EVERY_STEP)
+            reviewEveryStep = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.REVIEW_EVERY_STEP),
+            early = early
         ).run()
     }
 
@@ -887,7 +942,8 @@ class VoiceScrollService : Service(), Assistant.Controls {
         private const val MODE_INDICATOR_NOTIFICATION_ID = 22
         private const val MODE_INDICATOR_DURATION_MS = 2_800L
         private const val ACTION_STOP = "com.eyescroll.action.STOP_VOICE_SCROLL"
-        private const val AFTER_ACTION_DELAY_MS = 850L
+        private const val LOOK_AGAIN_MS = 300L
+        private const val MAX_EARLY_PLANS = 2
         private const val MAX_EARLIER_REQUESTS = 3
         private const val NOT_BUSY = -1L
         private const val COMMAND_RESULT_MS = 1_800L

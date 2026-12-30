@@ -41,6 +41,53 @@ internal object StepRisk {
     )
 }
 
+/** Finds the control that a [LlmCommandAgent.Planned] step means. Null unless exactly one fits. */
+internal fun ScreenSnapshot.resolve(planned: LlmCommandAgent.Planned): ScreenNode? {
+    val wanted = LaunchableAppCatalog.normalize(planned.label)
+    val usable = nodes.filter { it.enabled && !it.password }
+    fun named(node: ScreenNode) = wanted.isNotEmpty() && node.label.split(" | ").any { LaunchableAppCatalog.normalize(it) == wanted }
+    // The only field on screen is not good enough: a search text could end up in a message.
+    if (planned.type == "set_text") return usable.filter { it.editable && named(it) }.singleOrNull()
+    if (planned.type != "click_node") return null
+    // A button and the text inside it are one control.
+    fun button(node: ScreenNode) = generateSequence(node) { it.parentId?.let(::node) }.firstOrNull { it.clickable } ?: node
+    return usable.filter(::named).map(::button).distinctBy { it.id }.singleOrNull()
+}
+
+/**
+ * Waits until the screen has reacted to an action and stopped moving, or [MAX_SETTLE_MS] at most. A screen that shows no
+ * reaction gets [QUIET_SETTLE_MS], because some apps answer late.
+ */
+internal fun awaitSettled(before: ScreenSnapshot, capture: () -> ScreenSnapshot, sleep: (Long) -> Unit): ScreenSnapshot {
+    var waited = FIRST_LOOK_MS
+    sleep(FIRST_LOOK_MS)
+    var last = capture()
+    while (waited < MAX_SETTLE_MS) {
+        val reacted = !last.looksLike(before)
+        if (!reacted && waited >= QUIET_SETTLE_MS) break
+        sleep(LOOK_AGAIN_MS)
+        waited += LOOK_AGAIN_MS
+        val now = capture()
+        val still = now.looksLike(last)
+        last = now
+        if (still && reacted) break
+    }
+    return last
+}
+
+private fun ScreenSnapshot.looksLike(other: ScreenSnapshot): Boolean =
+    packageName == other.packageName && nodes.size == other.nodes.size && nodes.indices.all { index ->
+        val a = nodes[index]
+        val b = other.nodes[index]
+        a.id == b.id && a.bounds == b.bounds && a.selected == b.selected && a.checked == b.checked && a.state == b.state &&
+            a.enabled == b.enabled && (a.label == b.label || (ScreenChange.isClock(a.label) && ScreenChange.isClock(b.label)))
+    }
+
+private const val FIRST_LOOK_MS = 250L
+private const val LOOK_AGAIN_MS = 150L
+private const val QUIET_SETTLE_MS = 850L
+private const val MAX_SETTLE_MS = 1_150L
+
 /** What one action visibly did, worked out from the screens before and after it. */
 internal class ScreenChange private constructor(
     val text: String,
@@ -96,7 +143,7 @@ internal class ScreenChange private constructor(
         }
 
         /** Playback times change on their own and say nothing about the action. */
-        private fun isClock(label: String) = CLOCK.containsMatchIn(label)
+        fun isClock(label: String) = CLOCK.containsMatchIn(label)
         private fun quote(label: String) = if (label.isBlank()) "nothing" else "“${label.take(MAX_QUOTE)}”"
         private val CLOCK = Regex("\\d:\\d\\d")
         private const val MAX_LABELS = 5
