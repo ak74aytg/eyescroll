@@ -5,49 +5,72 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import org.json.JSONArray
-import org.json.JSONObject
 import org.vosk.Model
-import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
+import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import com.eyescroll.Assistant.Phase
 
-/** Streams microphone audio into local Vosk recognition for the lifetime of voice mode. */
-class VoiceScrollService : Service() {
+/**
+ * Listens for the lifetime of voice mode, runs direct commands on the device and hands everything else to the
+ * optional LLM agent. Fields without a synchronization marker belong to the main thread.
+ */
+class VoiceScrollService : Service(), Assistant.Controls {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val setupExecutor: ExecutorService = Executors.newSingleThreadExecutor()
-    private val commandExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    // Not a single thread: a cancelled request may sit in a network call for a while and must not delay the next.
+    private val commandExecutor: ExecutorService = Executors.newCachedThreadPool()
+    /** Identifies the current agent request. Raising it cancels whatever is running. */
     private val commandSequence = AtomicLong(0)
+    private val busySequence = AtomicLong(NOT_BUSY)
 
     @Volatile private var stopping = false
     private var setupInProgress = false
+    private var reloadWanted = false
     private var model: Model? = null
-    private var recognizer: Recognizer? = null
-    private var speechService: SpeechService? = null
-    private var appsBySpokenName: Map<String, LaunchableAppCatalog.LaunchableApp> = emptyMap()
+    private var engine: VoiceEngine? = null
+    private var assembler: UtteranceAssembler? = null
+    @Volatile private var appsBySpokenName: Map<String, LaunchableAppCatalog.LaunchableApp> = emptyMap()
+    private lateinit var matcher: CommandMatcher
+    private lateinit var replies: SpokenReplies
     private var agentName = "bobby"
     @Volatile private var commandModeEnabled = false
-    private var lastRecognizedPhrase = ""
-    private var lastRecognizedAt = 0L
+    @Volatile private var dictating = false
+    private var mediaFocus: AudioFocusRequest? = null
+    private val followUps = ConcurrentLinkedQueue<String>()
+    private val earlierRequests = ArrayDeque<String>()
+    private val answers = ArrayBlockingQueue<Boolean>(1)
+    private var busyView: Triple<Phase, String, Int>? = null
+    private val settle = Runnable { rest() }
+
+    private val isBusy get() = busySequence.get() == commandSequence.get()
 
     override fun onCreate() {
         super.onCreate()
         agentName = LaunchableAppCatalog.normalize(EyeScrollSettings.agentName(this))
+        matcher = CommandMatcher(agentName, emptyList())
+        replies = SpokenReplies(this) { speaking -> engine?.muted = speaking }
         createNotificationChannel()
         createModeIndicatorChannel()
+        instance = this
+        Assistant.controls = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -58,69 +81,77 @@ class VoiceScrollService : Service() {
 
         stopping = false
         startAsForeground()
-        if (!setupInProgress && speechService == null) {
-            setupInProgress = true
-            setStatus("Preparing offline voice recognition")
-            prepareRecognition()
-        }
+        if (!setupInProgress && engine == null) prepareRecognition()
         return START_NOT_STICKY
     }
 
     private fun prepareRecognition() {
+        setupInProgress = true
+        setStatus("Preparing offline voice recognition")
+        show(Phase.PREPARING, message = "Getting ready", floating = false)
+        agentName = LaunchableAppCatalog.normalize(EyeScrollSettings.agentName(this))
+        val name = agentName
+        val voiceModel = EyeScrollSettings.voiceModel(this)
+        val llmEnabled = EyeScrollSettings.isLlmEnabled(this)
+        val usePhoneRecognizer = llmEnabled &&
+            EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.PHONE_RECOGNIZER) &&
+            OnDeviceTranscriber.isAvailable(this)
+
         setupExecutor.execute {
             var loadedModel: Model? = null
-            var loadedRecognizer: Recognizer? = null
-            var loadedSpeechService: SpeechService? = null
             try {
-                val directory = VoiceModelInstaller.prepare(applicationContext) { percent ->
+                val directory = VoiceModelInstaller.prepare(applicationContext, voiceModel) { percent ->
                     mainHandler.post {
                         if (!stopping && setupInProgress) {
-                            setStatus(if (percent >= 0) "Downloading offline voice model · $percent%" else "Downloading offline voice model")
+                            val known = percent.takeIf { it >= 0 }
+                            setStatus("Downloading offline voice model" + known?.let { " · $it%" }.orEmpty())
+                            Assistant.update { it.copy(message = "Downloading the voice model", progress = known) }
                         }
                     }
                 }
                 if (stopping) return@execute
 
-                val appCatalog = LaunchableAppCatalog.load(packageManager, packageName)
+                val catalog = LaunchableAppCatalog.load(packageManager, packageName)
                 val createdModel = Model(directory.absolutePath)
                 loadedModel = createdModel
-                val createdRecognizer = if (EyeScrollSettings.isLlmEnabled(this)) {
-                    Recognizer(createdModel, SAMPLE_RATE_HZ)
-                } else {
-                    Recognizer(createdModel, SAMPLE_RATE_HZ, appCatalog.grammar(agentName))
-                }
-                createdRecognizer.setWords(true)
-                loadedRecognizer = createdRecognizer
-                val createdSpeechService = SpeechService(createdRecognizer, SAMPLE_RATE_HZ)
-                loadedSpeechService = createdSpeechService
-
-                val readyModel = createdModel
-                val readyRecognizer = createdRecognizer
-                val readySpeechService = createdSpeechService
+                val createdMatcher = CommandMatcher(name, catalog.appsBySpokenName.keys)
+                val transcriber = if (usePhoneRecognizer && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    OnDeviceTranscriber(
+                        applicationContext,
+                        language = recognizerLanguage(voiceModel),
+                        hints = catalog.appsBySpokenName.values.map { it.displayName }.distinct()
+                    )
+                } else null
+                val createdAssembler = UtteranceAssembler(
+                    constrained = VoskDecoder(createdModel, catalog.grammar(name, includeDialog = llmEnabled)),
+                    newOpenDecoder = { VoskDecoder(createdModel) },
+                    newTranscriber = { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) transcriber?.open() else null },
+                    matcher = createdMatcher,
+                    listener = speechListener
+                ).apply { dictationAllowed = llmEnabled }
                 mainHandler.post {
                     if (stopping) {
-                        readySpeechService.shutdown()
-                        readyRecognizer.close()
-                        readyModel.close()
+                        createdAssembler.close()
+                        createdModel.close()
                         return@post
                     }
-                    model = readyModel
-                    recognizer = readyRecognizer
-                    speechService = readySpeechService
-                    appsBySpokenName = appCatalog.appsBySpokenName
+                    model = createdModel
+                    matcher = createdMatcher
+                    assembler = createdAssembler
+                    appsBySpokenName = catalog.appsBySpokenName
                     setupInProgress = false
-                    loadedSpeechService = null
-                    loadedRecognizer = null
-                    loadedModel = null
-
-                    setStatus("Waiting for “hey $agentName” · ready")
-                    if (!readySpeechService.startListening(recognitionListener)) {
-                        fail("Could not start microphone capture", IllegalStateException("Vosk audio stream was already active"))
+                    engine = VoiceEngine(createdAssembler, Assistant::setLevel) { error ->
+                        mainHandler.post { if (!stopping) fail("Microphone capture stopped", error) }
+                    }.also { it.start() }
+                    if (reloadWanted) {
+                        reloadWanted = false
+                        reload()
+                    } else {
+                        setStatus("Waiting for “hey $agentName” · ready")
+                        rest()
                     }
                 }
             } catch (error: Exception) {
-                loadedSpeechService?.shutdown()
-                loadedRecognizer?.close()
                 loadedModel?.close()
                 mainHandler.post {
                     if (!stopping) fail("Voice recognition could not start", error)
@@ -129,96 +160,243 @@ class VoiceScrollService : Service() {
         }
     }
 
-    private val recognitionListener = object : RecognitionListener {
-        override fun onPartialResult(hypothesis: String?) = Unit
-
-        override fun onResult(hypothesis: String?) {
-            handleRecognition(hypothesis)
-        }
-
-        override fun onFinalResult(hypothesis: String?) {
-            handleRecognition(hypothesis)
-        }
-
-        override fun onError(exception: Exception?) {
-            Log.e(TAG, "Continuous microphone recognition failed", exception)
-            if (!stopping) fail("Microphone capture stopped", exception ?: IllegalStateException("Unknown audio error"))
-        }
-
-        override fun onTimeout() = Unit
+    /** The chosen model's accent, or the phone's own English variant when the choice is plain US English. */
+    private fun recognizerLanguage(voiceModel: VoiceModel): String {
+        val phone = Locale.getDefault()
+        return if (voiceModel.language == "en-US" && phone.language == "en" && phone.country.isNotBlank()) {
+            phone.toLanguageTag()
+        } else voiceModel.language
     }
 
-    private fun handleRecognition(json: String?) {
-        if (stopping || json.isNullOrBlank()) return
-        val result = try {
-            JSONObject(json)
-        } catch (error: Exception) {
-            Log.w(TAG, "Ignoring malformed Vosk result", error)
+    /** Applies settings that are fixed when the recognizer is built. */
+    private fun reload() {
+        if (stopping) return
+        if (setupInProgress) {
+            reloadWanted = true
             return
         }
-        val phrase = result.optString("text")
-        val normalizedPhrase = LaunchableAppCatalog.normalize(phrase)
-        if (isDuplicateRecognition(normalizedPhrase)) return
-        val wakePhrase = "hey $agentName"
-        val pausePhrase = "bye $agentName"
-        val commandPhrase = when {
-            normalizedPhrase == wakePhrase -> {
-                commandSequence.incrementAndGet()
-                commandModeEnabled = true
-                setStatus("${agentDisplayName()} ready · say a command or “$pausePhrase”")
-                showModeIndicator("${agentDisplayName()} is listening", "Say a supported command")
-                return
-            }
-            normalizedPhrase == pausePhrase || normalizedPhrase.startsWith("$pausePhrase ") -> {
-                commandSequence.incrementAndGet()
-                commandModeEnabled = false
-                setStatus("${agentDisplayName()} paused · say “$wakePhrase” to resume")
-                showModeIndicator("${agentDisplayName()} paused", "Say “$wakePhrase” to resume")
-                return
-            }
-            normalizedPhrase.startsWith("$wakePhrase ") -> {
-                if (!commandModeEnabled) {
-                    setStatus("${agentDisplayName()} ready · say a command or “$pausePhrase”")
-                    showModeIndicator("${agentDisplayName()} is listening", "Say a supported command")
-                }
-                commandModeEnabled = true
-                normalizedPhrase.removePrefix("$wakePhrase ")
-            }
-            commandModeEnabled -> normalizedPhrase
-            else -> return
-        }
-
-        if (commandPhrase.isBlank() || commandPhrase == "unk") return
-        val sequence = commandSequence.incrementAndGet()
-        if (handleSimpleCommand(commandPhrase)) return
-        if (EyeScrollSettings.isLlmEnabled(this)) processNaturalLanguageCommand(commandPhrase, sequence)
-        else setStatus("Didn't understand · enable the LLM for complex commands")
+        if (engine == null) return
+        commandSequence.incrementAndGet()
+        commandModeEnabled = false
+        stopListening()
+        releaseRecognition()
+        prepareRecognition()
     }
 
-    private fun showModeIndicator(title: String, message: String) {
-        mainHandler.post {
-            getSystemService(NotificationManager::class.java).notify(
-                MODE_INDICATOR_NOTIFICATION_ID,
-                NotificationCompat.Builder(this, MODE_INDICATOR_CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                    .setContentTitle(title)
-                    .setContentText(message)
-                    .setCategory(NotificationCompat.CATEGORY_STATUS)
-                    .setPriority(NotificationCompat.PRIORITY_HIGH)
-                    .setAutoCancel(true)
-                    .setTimeoutAfter(MODE_INDICATOR_DURATION_MS)
-                    .build()
-            )
+    private fun releaseRecognition() {
+        engine?.stop()
+        engine = null
+        assembler = null
+        model?.close()
+        model = null
+        Assistant.setLevel(0f)
+    }
+
+    /** The assembler reports from the audio thread. */
+    private val speechListener = object : UtteranceAssembler.Listener {
+        override fun onConstrained(text: String) = onMain { handleConstrained(LaunchableAppCatalog.normalize(text)) }
+        override fun onWake() = onMain { wake() }
+        override fun onInterim(text: String) = onMain {
+            if (dictating) Assistant.update { it.copy(heard = text, heardIsFinal = false) }
+        }
+        override fun onCommand(command: String) = onMain {
+            stopListening()
+            Assistant.update { it.copy(heard = command, heardIsFinal = true) }
+            if (!runKnownCommand(command)) understandRequest(listOf(command))
+        }
+        override fun onRequest(transcripts: List<String>) = onMain {
+            stopListening()
+            understandRequest(transcripts)
+        }
+        override fun onNothingHeard() = onMain {
+            stopListening()
+            if (isBusy) resumeBusyView() else rest()
+        }
+        private fun onMain(block: () -> Unit) { mainHandler.post { if (!stopping) block() } }
+    }
+
+    /** Handles speech while no request is being dictated. The recognizer can only answer with known phrases here. */
+    private fun handleConstrained(phrase: String) {
+        if (dictating) return
+        val afterWake = phrase.removePrefix("${matcher.wakePhrase} ").takeIf { it != phrase }
+        val command = afterWake ?: phrase
+        when {
+            phrase == matcher.wakePhrase -> { wake(); return }
+            phrase == matcher.pausePhrase || phrase.startsWith("${matcher.pausePhrase} ") -> { sleep(); return }
+            command.isBlank() || command == "unk" -> {
+                if (afterWake != null) wake()
+                return
+            }
+            // While the agent works, sound from the app it is using must not trigger anything but a stop.
+            isBusy && afterWake == null -> { if (command == "stop" || command == "cancel") cancel(); return }
+            afterWake != null -> {
+                if (!commandModeEnabled && !EyeScrollSettings.isLlmEnabled(this)) announceListening()
+                commandModeEnabled = true
+            }
+            !commandModeEnabled -> return
+        }
+        if ("unk" in command.split(' ')) {
+            if (!EyeScrollSettings.isLlmEnabled(this)) setStatus("Didn't understand · enable the LLM for complex commands")
+            return
+        }
+        Assistant.update { it.copy(heard = command, heardIsFinal = true) }
+        runKnownCommand(command)
+    }
+
+    /** Runs a phrase from the fixed command list. Returns false when it is not one. */
+    private fun runKnownCommand(command: String): Boolean {
+        when (command) {
+            matcher.pausePhrase -> { sleep(); return true }
+            "yes", "no" -> {
+                if (Assistant.state.value.phase != Phase.CONFIRMING && !awaitingAnswer) return false
+                answer(command == "yes")
+                return true
+            }
+            "cancel" -> { cancel(); return true }
+            "stop" -> if (isBusy) { cancel(); return true }
+        }
+        if (!handleSimpleCommand(command)) return false
+        val outcome = currentStatus.removePrefix("Listening · ").replaceFirstChar { it.uppercase() }
+        AgentConsoleStore.finish(AgentConsoleStore.start(command), outcome)
+        if (!isBusy) finish(Phase.DONE, outcome, COMMAND_RESULT_MS)
+        return true
+    }
+
+    private fun understandRequest(transcripts: List<String>) {
+        val best = transcripts.firstOrNull { it.isNotBlank() } ?: run { if (isBusy) resumeBusyView() else rest(); return }
+        Assistant.update { it.copy(heard = best, heardIsFinal = true) }
+        for (transcript in transcripts) {
+            val command = matcher.resolve(transcript) ?: continue
+            if (runKnownCommand(command)) return
+        }
+        when {
+            !EyeScrollSettings.isLlmEnabled(this) -> {
+                setStatus("Didn't understand · enable the LLM for complex commands")
+                finish(Phase.PROBLEM, "I only know direct commands until AI mode is on", PROBLEM_MS)
+            }
+            isBusy -> {
+                followUps.add(best)
+                if (awaitingAnswer) resumeBusyView() else show(Phase.WORKING, message = "Got it, adjusting")
+            }
+            else -> startRequest(best, transcripts.filter { it != best })
         }
     }
 
-    @Synchronized
-    private fun isDuplicateRecognition(phrase: String): Boolean {
-        val now = SystemClock.elapsedRealtime()
-        val isDuplicate = phrase == lastRecognizedPhrase && now - lastRecognizedAt < RECOGNITION_DEDUPE_MS
-        lastRecognizedPhrase = phrase
-        lastRecognizedAt = now
-        return isDuplicate
+    private fun wake() {
+        commandModeEnabled = true
+        if (!EyeScrollSettings.isLlmEnabled(this)) {
+            announceListening()
+            rest()
+            return
+        }
+        setStatus("${agentDisplayName()} is listening · say your request")
+        replies.stop()
+        dictating = true
+        assembler?.startDictation()
+        if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.QUIET_MEDIA)) quietMedia()
+        Assistant.update { it.copy(heard = "", heardIsFinal = false) }
+        show(Phase.LISTENING, message = if (isBusy) "Still working. Add something?" else "I'm listening")
+        if (!EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.FLOATING_BOX)) {
+            showModeIndicator("${agentDisplayName()} is listening", "Say your request")
+        }
+    }
+
+    private fun announceListening() {
+        setStatus("${agentDisplayName()} ready · say a command or “${matcher.pausePhrase}”")
+        showModeIndicator("${agentDisplayName()} is listening", "Say a supported command")
+    }
+
+    private fun sleep() {
+        commandSequence.incrementAndGet()
+        answers.offer(false)
+        stopListening()
+        commandModeEnabled = false
+        setStatus("${agentDisplayName()} paused · say “${matcher.wakePhrase}” to resume")
+        showModeIndicator("${agentDisplayName()} paused", "Say “${matcher.wakePhrase}” to resume")
+        rest()
+    }
+
+    private fun stopListening() {
+        dictating = false
+        assembler?.stopDictation()
+        mediaFocus?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
+        mediaFocus = null
+    }
+
+    private fun quietMedia() {
+        if (mediaFocus != null) return
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+            ).build()
+        getSystemService(AudioManager::class.java).requestAudioFocus(request)
+        mediaFocus = request
+    }
+
+    // Assistant.Controls
+
+    override fun listen() {
+        if (engine != null) wake()
+    }
+
+    override fun submit(text: String) {
+        if (text.isBlank() || engine == null) return
+        stopListening()
+        commandModeEnabled = true
+        understandRequest(listOf(text.trim()))
+    }
+
+    override fun beginEditing() {
+        mainHandler.removeCallbacks(settle)
+        stopListening()
+    }
+
+    override fun cancel() {
+        val wasBusy = isBusy
+        commandSequence.incrementAndGet()
+        answers.offer(false)
+        followUps.clear()
+        stopListening()
+        if (wasBusy) {
+            setStatus("Stopped")
+            finish(Phase.DONE, "Stopped", COMMAND_RESULT_MS)
+        } else rest()
+    }
+
+    override fun answer(allow: Boolean) {
+        if (!awaitingAnswer) return
+        stopListening()
+        answers.offer(allow)
+        show(Phase.WORKING, message = if (allow) "Continuing" else "Leaving it")
+    }
+
+    // What the user sees
+
+    private fun show(phase: Phase, message: String, step: Int = 0, floating: Boolean = EyeScrollSettings.isLlmEnabled(this)) {
+        mainHandler.removeCallbacks(settle)
+        if (phase == Phase.THINKING || phase == Phase.WORKING || phase == Phase.CONFIRMING) busyView = Triple(phase, message, step)
+        val box = floating && EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.FLOATING_BOX)
+        Assistant.update { it.copy(phase = phase, message = message, progress = null, step = step, floating = box) }
+    }
+
+    /** Returns to the agent's progress or question after listening for an addition. */
+    private fun resumeBusyView() {
+        val (phase, message, step) = busyView ?: return
+        show(phase, message, step)
+    }
+
+    /** Shows a result, then goes quiet. */
+    private fun finish(phase: Phase, message: String, visibleMs: Long) {
+        show(phase, message)
+        mainHandler.postDelayed(settle, visibleMs)
+    }
+
+    private fun rest() {
+        mainHandler.removeCallbacks(settle)
+        if (stopping || engine == null) return
+        val phase = if (commandModeEnabled) Phase.READY else Phase.SLEEPING
+        Assistant.update { it.copy(phase = phase, message = "", step = 0, floating = false) }
     }
 
     /** Keep commands this app already understands completely on-device. */
@@ -350,68 +528,126 @@ class VoiceScrollService : Service() {
         word.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
     }
 
-    private fun processNaturalLanguageCommand(command: String, sequence: Long) {
+    @Volatile private var awaitingAnswer = false
+
+    private fun startRequest(command: String, otherTranscripts: List<String>) {
+        val sequence = commandSequence.incrementAndGet()
+        busySequence.set(sequence)
+        followUps.clear()
+        answers.clear()
+        val earlier = earlierRequests.toList()
         setStatus("Planning command with your configured LLM")
+        show(Phase.THINKING, "Thinking")
         commandExecutor.execute {
-            if (commandSequence.get() != sequence || !commandModeEnabled || stopping) return@execute
             val consoleId = AgentConsoleStore.start(command)
-            try {
-                val config = EyeScrollSettings.llmConfig(this)
-                val installedApps = appsBySpokenName.values.map { it.displayName }.distinct()
-                val agent = LlmCommandAgent(config) { phase, response ->
-                    AgentConsoleStore.addReply(consoleId, phase, response)
-                }
-                val history = mutableListOf<String>()
-                for (stepNumber in 1..MAX_AGENT_STEPS) {
-                    if (!agentSessionIsCurrent(sequence)) return@execute
-                    val screen = ScrollAccessibilityService.captureScreenTree()
-                    val step = agent.nextStep(command, screen.toJson(), history, installedApps)
-                    if (!agentSessionIsCurrent(sequence)) return@execute
-                    if (step.done) {
-                        val summary = step.summary.take(140).ifBlank { "Complex request finished" }
-                        AgentConsoleStore.addReply(consoleId, "Agent status", summary)
-                        setStatus(summary)
-                        return@execute
-                    }
-                    val action = step.action ?: error("The LLM did not provide the next action.")
-                    if (!isAgentActionEnabled(action)) {
-                        val reason = "Stopped · enable ${action.type.replace('_', ' ')} in Settings to continue"
-                        AgentConsoleStore.addReply(consoleId, "Agent status", reason)
-                        setStatus(reason)
-                        return@execute
-                    }
-                    val targetContext = if (action.nodeId.isNotBlank()) screen.contextFor(action.nodeId) else JSONArray()
-                    setStatus("Safety review · ${step.summary.take(80)}")
-                    val review = agent.review(command, action, targetContext, history)
-                    if (!agentSessionIsCurrent(sequence)) return@execute
-                    if (!review.safe) {
-                        val reason = "Action stopped by safety review · ${review.reason.take(100)}"
-                        AgentConsoleStore.addReply(consoleId, "Agent status", reason)
-                        setStatus(reason)
-                        return@execute
-                    }
-                    val result = executeAgentAction(action)
-                    when (result) {
-                        AgentActionResult.BLOCKED -> return@execute
-                        AgentActionResult.STALE -> history.add("$stepNumber: target changed; inspect the new screen")
-                        AgentActionResult.DONE -> {
-                            history.add("$stepNumber: ${step.summary.take(100)} (${action.type})")
-                            setStatus("Step $stepNumber · ${step.summary.take(100)}")
-                            if (action.type != "wait") Thread.sleep(AFTER_ACTION_DELAY_MS)
-                        }
-                    }
-                }
-                if (agentSessionIsCurrent(sequence)) {
-                    val reason = "Paused after $MAX_AGENT_STEPS steps to prevent a stuck loop"
-                    AgentConsoleStore.addReply(consoleId, "Agent status", reason)
-                    setStatus(reason)
-                }
+            val outcome = try {
+                runAgent(command, otherTranscripts, earlier, sequence, consoleId)
+            } catch (error: InterruptedException) {
+                null
             } catch (error: Exception) {
                 Log.w(TAG, "Complex command failed", error)
-                val reason = "${error.javaClass.simpleName}: ${error.message ?: "LLM request failed"}".take(500)
-                AgentConsoleStore.addReply(consoleId, "Agent error", reason)
-                if (agentSessionIsCurrent(sequence)) setStatus("Agent paused · check the current screen and LLM connection")
+                AgentConsoleStore.addReply(
+                    consoleId, "Agent error",
+                    "${error.javaClass.simpleName}: ${error.message ?: "LLM request failed"}".take(500)
+                )
+                Outcome(false, "Something went wrong. Check the Activity tab.")
             }
+            AgentConsoleStore.finish(consoleId, outcome?.message ?: "Stopped")
+            mainHandler.post {
+                if (outcome == null || stopping || commandSequence.get() != sequence) return@post
+                busySequence.compareAndSet(sequence, NOT_BUSY)
+                setStatus(outcome.message)
+                earlierRequests.addLast("$command → ${outcome.message}")
+                while (earlierRequests.size > MAX_EARLIER_REQUESTS) earlierRequests.removeFirst()
+                // Something said in the last moment still counts, as a new request.
+                val late = followUps.poll()
+                when {
+                    dictating -> Unit
+                    late != null -> startRequest(late, emptyList())
+                    else -> {
+                        finish(if (outcome.success) Phase.DONE else Phase.PROBLEM, outcome.message, PROBLEM_MS)
+                        if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.SPOKEN_REPLIES)) replies.say(outcome.message)
+                    }
+                }
+            }
+        }
+    }
+
+    private class Outcome(val success: Boolean, val message: String)
+
+    /** Works through one request step by step. Returns null when it was cancelled. */
+    private fun runAgent(
+        command: String,
+        otherTranscripts: List<String>,
+        earlier: List<String>,
+        sequence: Long,
+        consoleId: Long
+    ): Outcome? {
+        val installedApps = appsBySpokenName.values.map { it.displayName }.distinct()
+        val agent = LlmCommandAgent(EyeScrollSettings.llmConfig(this)) { phase, response ->
+            AgentConsoleStore.addReply(consoleId, phase, response)
+        }
+        val history = mutableListOf<String>()
+        val additions = mutableListOf<String>()
+        for (stepNumber in 1..MAX_AGENT_STEPS) {
+            if (!agentSessionIsCurrent(sequence)) return null
+            while (true) additions.add(followUps.poll() ?: break)
+            val context = LlmCommandAgent.RequestContext(otherTranscripts, additions.toList(), earlier)
+            val screen = ScrollAccessibilityService.captureScreenTree()
+            val step = agent.nextStep(command, context, screen.toJson(), history, installedApps)
+            if (!agentSessionIsCurrent(sequence)) return null
+            if (step.done) {
+                if (followUps.isNotEmpty()) continue
+                return Outcome(true, step.summary.take(140).ifBlank { "Done" })
+            }
+            val action = step.action ?: error("The LLM did not provide the next action.")
+            if (!isAgentActionEnabled(action)) {
+                return Outcome(false, "Turn on “${action.type.replace('_', ' ')}” in Settings to continue")
+            }
+            val targetContext = if (action.nodeId.isNotBlank()) screen.contextFor(action.nodeId) else JSONArray()
+            progress(sequence, stepNumber, step.summary)
+            val review = agent.review(command, context, action, targetContext, history)
+            if (!agentSessionIsCurrent(sequence)) return null
+            if (!review.safe) {
+                AgentConsoleStore.addReply(consoleId, "Asked you", "${step.summary}\n${review.reason}")
+                val allowed = askUser(sequence, stepNumber, step.summary, review.reason)
+                if (!agentSessionIsCurrent(sequence)) return null
+                AgentConsoleStore.addReply(consoleId, "Your answer", if (allowed) "Allowed" else "Not allowed")
+                if (!allowed) return Outcome(false, "Stopped before: ${step.summary.take(100)}")
+            }
+            when (executeAgentAction(action)) {
+                AgentActionResult.BLOCKED -> return Outcome(false, "Android blocked: ${step.summary.take(100)}")
+                AgentActionResult.STALE -> history.add("$stepNumber: target changed; inspect the new screen")
+                AgentActionResult.DONE -> {
+                    history.add("$stepNumber: ${step.summary.take(100)} (${action.type})")
+                    if (action.type != "wait") Thread.sleep(AFTER_ACTION_DELAY_MS)
+                }
+            }
+        }
+        return Outcome(false, "Paused after $MAX_AGENT_STEPS steps to avoid a loop")
+    }
+
+    private fun progress(sequence: Long, step: Int, summary: String) = mainHandler.post {
+        if (!agentSessionIsCurrent(sequence)) return@post
+        setStatus("Step $step · ${summary.take(100)}")
+        // Keep the live transcript on screen while the user is adding something.
+        if (!dictating) show(Phase.WORKING, summary.take(140), step)
+    }
+
+    /** The reviewer was not sure this is what the user asked for, so only the user can approve it. */
+    private fun askUser(sequence: Long, step: Int, summary: String, reason: String): Boolean {
+        answers.clear()
+        awaitingAnswer = true
+        mainHandler.post {
+            if (!agentSessionIsCurrent(sequence)) return@post
+            stopListening()
+            setStatus("Needs your OK · ${summary.take(80)}")
+            show(Phase.CONFIRMING, "${summary.take(100)}\n${reason.take(120)}", step)
+        }
+        return try {
+            answers.poll(ANSWER_TIMEOUT_S, TimeUnit.SECONDS) ?: false
+        } finally {
+            awaitingAnswer = false
         }
     }
 
@@ -488,7 +724,6 @@ class VoiceScrollService : Service() {
     private fun fail(message: String, error: Exception) {
         Log.e(TAG, message, error)
         setupInProgress = false
-        currentStatus = message
         getSystemService(NotificationManager::class.java).notify(
             ERROR_NOTIFICATION_ID,
             NotificationCompat.Builder(this, CHANNEL_ID)
@@ -498,8 +733,11 @@ class VoiceScrollService : Service() {
                 .setAutoCancel(true)
                 .build()
         )
+        failure = "$message. ${error.message.orEmpty()}".trim()
         stopSelf()
     }
+
+    private var failure: String? = null
 
     private fun startAsForeground() {
         val notification = notification()
@@ -548,6 +786,23 @@ class VoiceScrollService : Service() {
             .build()
     }
 
+    private fun showModeIndicator(title: String, message: String) {
+        mainHandler.post {
+            getSystemService(NotificationManager::class.java).notify(
+                MODE_INDICATOR_NOTIFICATION_ID,
+                NotificationCompat.Builder(this, MODE_INDICATOR_CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                    .setContentTitle(title)
+                    .setContentText(message)
+                    .setCategory(NotificationCompat.CATEGORY_STATUS)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .setTimeoutAfter(MODE_INDICATOR_DURATION_MS)
+                    .build()
+            )
+        }
+    }
+
     private fun setStatus(status: String) {
         currentStatus = status
         getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification())
@@ -557,16 +812,16 @@ class VoiceScrollService : Service() {
         stopping = true
         setupInProgress = false
         commandModeEnabled = false
-        currentStatus = "Voice scrolling stopped"
+        commandSequence.incrementAndGet()
+        mainHandler.removeCallbacks(settle)
+        stopListening()
         setupExecutor.shutdownNow()
         commandExecutor.shutdownNow()
-        speechService?.stop()
-        speechService?.shutdown()
-        speechService = null
-        recognizer?.close()
-        recognizer = null
-        model?.close()
-        model = null
+        releaseRecognition()
+        replies.close()
+        if (Assistant.controls === this) Assistant.controls = null
+        if (instance === this) instance = null
+        Assistant.update { Assistant.State(message = failure.orEmpty()) }
         super.onDestroy()
     }
 
@@ -581,13 +836,22 @@ class VoiceScrollService : Service() {
         private const val MODE_INDICATOR_NOTIFICATION_ID = 22
         private const val MODE_INDICATOR_DURATION_MS = 2_800L
         private const val ACTION_STOP = "com.eyescroll.action.STOP_VOICE_SCROLL"
-        private const val SAMPLE_RATE_HZ = 16_000f
         private const val AFTER_ACTION_DELAY_MS = 850L
         private const val MAX_AGENT_STEPS = 30
-        private const val RECOGNITION_DEDUPE_MS = 1_200L
+        private const val MAX_EARLIER_REQUESTS = 3
+        private const val NOT_BUSY = -1L
+        private const val COMMAND_RESULT_MS = 1_800L
+        private const val PROBLEM_MS = 5_000L
+        private const val ANSWER_TIMEOUT_S = 45L
 
+        private var instance: VoiceScrollService? = null
 
-        @Volatile var currentStatus: String = "Voice scrolling stopped"
-            private set
+        fun start(context: Context) = context.startForegroundService(Intent(context, VoiceScrollService::class.java))
+        fun stop(context: Context) = context.stopService(Intent(context, VoiceScrollService::class.java))
+
+        /** Call from the main thread after changing the name, voice model, or LLM mode. Does nothing when stopped. */
+        fun applySettings() { instance?.reload() }
     }
+
+    private var currentStatus = "Starting"
 }

@@ -11,6 +11,9 @@ import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityEvent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -20,9 +23,12 @@ import java.util.concurrent.TimeUnit
 /** Dispatches user-requested gestures and provides a structured accessibility tree for optional LLM planning. */
 class ScrollAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var voiceBox: FloatingVoiceBox? = null
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            // The floating voice box is ours but is never the app the user is in.
+            if (event.packageName == packageName && event.className?.startsWith(packageName) != true) return
             foregroundPackageName = event.packageName?.toString()
             Log.v(TAG, "Foreground window changed: package=${event.packageName}")
         }
@@ -37,6 +43,9 @@ class ScrollAccessibilityService : AccessibilityService() {
         @Volatile private var foregroundPackageName: String? = null
         @Volatile private var lastGestureAt = 0L
         private const val TAG = "EyeScrollA11y"
+
+        private val mutableConnected = MutableStateFlow(false)
+        val connected: StateFlow<Boolean> = mutableConnected.asStateFlow()
 
         fun isConnected(): Boolean = instance != null
 
@@ -358,13 +367,31 @@ class ScrollAccessibilityService : AccessibilityService() {
                 val gesture = GestureDescription.Builder()
                     .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
                     .build()
-                val accepted = service.dispatchGesture(gesture, null, null)
+                val accepted = send(service, gesture, duration)
                 if (!accepted) Log.w(TAG, "System rejected $name")
                 accepted
             } catch (error: RuntimeException) {
                 Log.e(TAG, "Could not perform $name", error)
                 false
             }
+        }
+
+        /** Sends a gesture, letting it pass through the floating voice box when that is on screen. */
+        private fun send(
+            service: ScrollAccessibilityService,
+            gesture: GestureDescription,
+            durationMs: Long,
+            callback: AccessibilityService.GestureResultCallback? = null
+        ): Boolean {
+            val box = service.voiceBox?.takeIf { it.isShowing } ?: return service.dispatchGesture(gesture, callback, null)
+            service.mainHandler.post {
+                box.setTouchable(false)
+                service.mainHandler.postDelayed({
+                    if (!service.dispatchGesture(gesture, callback, null)) Log.w(TAG, "System rejected gesture")
+                }, WINDOW_UPDATE_MS)
+                service.mainHandler.postDelayed({ box.setTouchable(true) }, WINDOW_UPDATE_MS + durationMs + WINDOW_UPDATE_MS)
+            }
+            return true
         }
 
         private fun <T> ScrollAccessibilityService.runOnMain(block: () -> T): T? {
@@ -446,7 +473,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                 val gesture = GestureDescription.Builder()
                     .addStroke(GestureDescription.StrokeDescription(path, 0, durationMs))
                     .build()
-                val accepted = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+                val accepted = send(service, gesture, durationMs, object : AccessibilityService.GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
                         Log.i(TAG, "$gestureName completed")
                     }
@@ -454,7 +481,7 @@ class ScrollAccessibilityService : AccessibilityService() {
                     override fun onCancelled(gestureDescription: GestureDescription?) {
                         Log.w(TAG, "$gestureName cancelled")
                     }
-                }, null)
+                })
                 if (!accepted) Log.e(TAG, "System rejected $gestureName")
                 return accepted
             } catch (error: RuntimeException) {
@@ -463,6 +490,8 @@ class ScrollAccessibilityService : AccessibilityService() {
             }
         }
 
+        /** Time for the window manager to apply a flag change. */
+        private const val WINDOW_UPDATE_MS = 60L
         private const val GESTURE_COOLDOWN_MS = 500L
         private const val SCROLL_DURATION_MS = 320L
         private const val TAP_DURATION_MS = 80L
@@ -477,13 +506,18 @@ class ScrollAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        mutableConnected.value = true
+        voiceBox = FloatingVoiceBox(this).also { it.attach() }
         Log.i(TAG, "onServiceConnected; service instance registered")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         Log.w(TAG, "onUnbind; clearing service instance")
+        voiceBox?.detach()
+        voiceBox = null
         if (instance === this) {
             instance = null
+            mutableConnected.value = false
             foregroundPackageName = null
         }
         return super.onUnbind(intent)
@@ -491,8 +525,11 @@ class ScrollAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         Log.w(TAG, "onDestroy; clearing service instance")
+        voiceBox?.detach()
+        voiceBox = null
         if (instance === this) {
             instance = null
+            mutableConnected.value = false
             foregroundPackageName = null
         }
         super.onDestroy()

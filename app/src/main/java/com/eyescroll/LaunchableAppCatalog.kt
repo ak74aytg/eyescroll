@@ -21,16 +21,9 @@ internal class LaunchableAppCatalog private constructor(
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     }
 
-    fun grammar(agentName: String): String {
-        val commands = mutableListOf(
-            "up", "down", "left", "right", "swipe left", "swipe right",
-            "tap", "tap center", "tap the center of the screen", "tap the middle of the screen",
-            "play", "pause", "stop", "start", "back", "mute", "volume up", "volume down", "close all",
-            "next", "previous", "next reel", "next video", "previous reel", "previous video",
-            "scroll up", "scroll down", "go up", "go down", "go to next reel", "go to next video",
-            "go to previous reel", "go to previous video", "scroll to next reel", "scroll to previous reel",
-            "scroll down a bit", "scroll down a little", "scroll up a bit", "scroll up a little"
-        )
+    fun grammar(agentName: String, includeDialog: Boolean): String {
+        val commands = CommandMatcher.SIMPLE_COMMANDS.toMutableList()
+        if (includeDialog) commands += CommandMatcher.DIALOG_COMMANDS
         appsBySpokenName.keys.forEach {
             commands.add("open $it")
             commands.add("close $it")
@@ -54,24 +47,23 @@ internal class LaunchableAppCatalog private constructor(
             @Suppress("DEPRECATION")
             val activities = packageManager.queryIntentActivities(launcherIntent, 0)
 
-            val candidates = activities.mapNotNull { resolveInfo ->
-                val activityInfo = resolveInfo.activityInfo ?: return@mapNotNull null
-                if (activityInfo.packageName == ownPackageName) return@mapNotNull null
+            val candidates = activities.flatMap { resolveInfo ->
+                val activityInfo = resolveInfo.activityInfo ?: return@flatMap emptyList()
+                if (activityInfo.packageName == ownPackageName) return@flatMap emptyList()
 
                 val displayName = try {
                     resolveInfo.loadLabel(packageManager)?.toString()?.trim().orEmpty()
                 } catch (_: RuntimeException) {
                     ""
                 }
-                val spokenName = normalize(displayName)
-                if (spokenName.isBlank() || spokenName.length > MAX_NAME_LENGTH) return@mapNotNull null
-
-                LaunchableApp(
-                    spokenName = spokenName,
-                    displayName = displayName,
-                    packageName = activityInfo.packageName,
-                    activityName = activityInfo.name
-                )
+                spokenNames(displayName).map { spokenName ->
+                    LaunchableApp(
+                        spokenName = spokenName,
+                        displayName = displayName,
+                        packageName = activityInfo.packageName,
+                        activityName = activityInfo.name
+                    )
+                }
             }.distinctBy { "${it.spokenName}:${it.packageName}" }
 
             // A spoken label that refers to multiple packages cannot be safely resolved.
@@ -80,6 +72,17 @@ internal class LaunchableAppCatalog private constructor(
                 .mapValues { (_, matches) -> matches.first() }
 
             return LaunchableAppCatalog(uniqueNames)
+        }
+
+        /**
+         * The label plus a form split at capitals and digits: "YouTube" is also "you tube". Vosk skips grammar words
+         * missing from its dictionary, so brand names often match only in split form.
+         */
+        fun spokenNames(displayName: String): List<String> {
+            val split = displayName
+                .replace(Regex("(?<=\\p{Ll})(?=\\p{Lu})|(?<=\\p{L})(?=\\p{N})|(?<=\\p{N})(?=\\p{L})"), " ")
+            return listOf(normalize(displayName), normalize(split)).distinct()
+                .filter { it.isNotBlank() && it.length <= MAX_NAME_LENGTH }
         }
 
         fun normalize(text: String): String = text

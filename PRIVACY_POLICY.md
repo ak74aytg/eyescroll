@@ -1,16 +1,16 @@
 # EyeScroll Privacy Policy
 
-Last updated: December 6, 2026
+Last updated: December 30, 2026
 
 EyeScroll provides hands-free screen gestures, app navigation, and audio controls using spoken commands. Optional LLM mode can plan complex spoken requests.
 
 ## Microphone and speech recognition
 
-When voice scrolling is active, EyeScroll captures microphone audio and processes it on the device using Vosk. Say “hey [agent name]” to activate commands and “bye [agent name]” to pause them. While paused, other recognized phrases are ignored; the microphone remains active to detect the wake phrase. Audio is not recorded to a file or sent to a speech-recognition server. Voice commands are processed locally. The most recent status may appear in EyeScroll's ongoing notification.
+When voice scrolling is active, EyeScroll captures microphone audio and processes it on the device using Vosk and, for LLM requests on Android 13 or later, the on-device speech recognizer built into the phone. Say “hey [agent name]” to activate commands and “bye [agent name]” to pause them. While paused, other recognized phrases are ignored; the microphone remains active to detect the wake phrase. Audio is not recorded to a file or sent to a speech-recognition server. Voice commands are processed locally. The most recent status may appear in EyeScroll's ongoing notification.
 
 ## Voice model download
 
-The first voice session downloads the English speech model from `alphacephei.com` over HTTPS. The model is stored in EyeScroll's app-private storage and used for later offline sessions. The download host may receive standard network connection information, such as the device IP address. EyeScroll does not send microphone audio with this download. Uninstall EyeScroll or clear its app data to remove the model.
+The first voice session downloads the English speech model you selected from `alphacephei.com` over HTTPS. The model is stored in EyeScroll's app-private storage and used for later offline sessions. The download host may receive standard network connection information, such as the device IP address. EyeScroll does not send microphone audio with this download. Uninstall EyeScroll or clear its app data to remove the model.
 
 ## Accessibility service
 
@@ -18,7 +18,7 @@ If enabled, EyeScroll uses Android Accessibility to send voice-requested gesture
 
 ## Collection, sharing, and retention
 
-EyeScroll has no account, advertising, analytics, or tracking features. It does not store voice recordings, transcripts, or screen content in app storage. The API key is encrypted on-device using Android Keystore. If LLM mode is enabled, the spoken request, structured accessibility tree, proposed actions, target context, and any requested form-entry text are sent to the user-configured endpoint; that provider handles submitted data under its own terms and retention policy. The local speech model remains on the device until app data is cleared or the app is uninstalled.
+In LLM mode, a request is transcribed only after you say the wake phrase or tap the microphone. The request sent to your endpoint includes alternative transcriptions of the same speech, anything you add while it is working, and your last three requests in this session with their results. EyeScroll has no account, advertising, analytics, or tracking features. It does not store voice recordings, transcripts, or screen content in app storage. The API key is encrypted on-device using Android Keystore. If LLM mode is enabled, the spoken request, structured accessibility tree, proposed actions, target context, and any requested form-entry text are sent to the user-configured endpoint; that provider handles submitted data under its own terms and retention policy. The local speech model remains on the device until app data is cleared or the app is uninstalled.
 
 ## Children
 
