@@ -29,8 +29,9 @@ internal class CommandMatcher(agentName: String, appNames: Collection<String>) {
         val heardWords = heard.split(' ').size
         // A long sentence is a request, even if it begins like a command.
         if (heardWords > commandWords + 2) return null
-        val threshold = if (commandWords == 1) SHORT_AGREEMENT else AGREEMENT
-        return command.takeIf { similarity(command, heard) >= threshold }
+        // Open recognition of one lone word is close to random ("mute" comes back as "new"), so it carries no veto.
+        if (commandWords == 1 && heardWords == 1) return command
+        return command.takeIf { similarity(command, heard) >= AGREEMENT }
     }
 
     /** Resolves an open transcript to a local command, tolerating polite filler and small mishearings. */
@@ -89,7 +90,7 @@ internal class CommandMatcher(agentName: String, appNames: Collection<String>) {
         val SIMPLE_COMMANDS = listOf(
             "up", "down", "left", "right", "swipe left", "swipe right",
             "tap", "tap center", "tap the center", "tap the center of the screen", "tap the middle of the screen",
-            "play", "pause", "stop", "start", "back", "mute", "volume up", "volume down", "close all",
+            "play", "pause", "stop", "start", "back", "go back", "go home", "mute", "volume up", "volume down", "close all",
             "next", "previous", "next reel", "next video", "previous reel", "previous video",
             "scroll up", "scroll down", "go up", "go down", "go to next reel", "go to next video",
             "go to previous reel", "go to previous video", "scroll to next reel", "scroll to previous reel",
@@ -104,8 +105,7 @@ internal class CommandMatcher(agentName: String, appNames: Collection<String>) {
         private val TRAILING_FILLER = listOf("please", "for me", "now", "thanks", "thank you")
         private val NOISE_WORDS = setOf("the", "a", "uh", "um", "huh", "hmm", "ah", "unk")
 
-        private const val AGREEMENT = 0.45f
-        private const val SHORT_AGREEMENT = 0.34f
+        private const val AGREEMENT = 0.4f
         private const val FUZZY_MATCH = 0.8f
         private const val FUZZY_MARGIN = 0.05f
         private const val WAKE_MATCH = 0.68f
@@ -115,6 +115,8 @@ internal class CommandMatcher(agentName: String, appNames: Collection<String>) {
         /** Vosk reports breaths and background hum as these filler words. */
         fun isNoise(text: String): Boolean =
             LaunchableAppCatalog.normalize(text).split(' ').all { it.isBlank() || it in NOISE_WORDS }
+
+        fun dropLeadingNoise(text: String): String = text.split(' ').dropWhile { it in NOISE_WORDS }.joinToString(" ")
 
         /** 0..1 likeness that ignores word boundaries and averages spelling with sound. */
         fun similarity(first: String, second: String): Float {

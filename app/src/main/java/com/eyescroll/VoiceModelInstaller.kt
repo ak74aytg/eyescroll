@@ -12,14 +12,13 @@ import java.util.zip.ZipInputStream
 
 /** Offline Vosk models the user can choose from. [language] also selects the phone's own recognizer. */
 internal enum class VoiceModel(val directoryName: String, val label: String, val detail: String, val language: String) {
-    COMPACT("vosk-model-small-en-us-0.15", "Standard", "US English · 40 MB · lightest on battery", "en-US"),
-    ACCURATE("vosk-model-en-us-0.22-lgraph", "High accuracy", "US English · 128 MB · uses more memory", "en-US"),
-    INDIAN("vosk-model-small-en-in-0.4", "Indian English", "Tuned for Indian accents · 36 MB", "en-IN")
+    COMPACT("vosk-model-small-en-us-0.15", "US English", "Best for most people · 40 MB", "en-US"),
+    INDIAN("vosk-model-small-en-in-0.4", "Indian English", "Try this if I mishear an Indian accent · 36 MB", "en-IN")
 }
 
 /** Downloads and safely extracts each offline voice model once into app-private storage. */
 internal object VoiceModelInstaller {
-    private const val MAX_ARCHIVE_BYTES = 200L * 1024 * 1024
+    private const val MAX_ARCHIVE_BYTES = 120L * 1024 * 1024
     private const val MAX_EXTRACTED_BYTES = 500L * 1024 * 1024
 
     @Throws(IOException::class)

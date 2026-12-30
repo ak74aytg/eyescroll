@@ -177,8 +177,9 @@ internal class OnDeviceTranscriber(
         private const val MAX_HINTS = 150
         private const val FINISH_TIMEOUT_MS = 1_800L
         private val END = ByteArray(0)
-
-        fun isAvailable(context: Context): Boolean =
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
     }
 }
+
+/** Kept outside [OnDeviceTranscriber] so that older Android versions never load that class. */
+internal fun hasOnDeviceRecognizer(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)

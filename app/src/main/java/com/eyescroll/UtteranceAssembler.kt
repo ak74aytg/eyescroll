@@ -41,6 +41,8 @@ internal class UtteranceAssembler(
         /** An open request: transcripts from best to worst. */
         fun onRequest(transcripts: List<String>)
         fun onNothingHeard()
+        /** The last [onWake] was a mistake and should have no lasting effect. */
+        fun onFalseWake()
     }
 
     /** With this on, the wake phrase opens dictation as soon as it is heard. */
@@ -57,6 +59,8 @@ internal class UtteranceAssembler(
     private var finishedText = ""
     private var lastText = ""
     private var constrainedText = ""
+    /** True after waking on an unfinished guess, until the constrained decoder's own result repeats it. */
+    private var wakeInDoubt = false
 
     fun startDictation() { requested = true }
     fun stopDictation() { requested = false }
@@ -82,7 +86,8 @@ internal class UtteranceAssembler(
             if (!CommandMatcher.isNoise(text)) finishedText = "$finishedText $text".trim()
         }
         val partial = decoder.partial().takeUnless { CommandMatcher.isNoise(it) }.orEmpty()
-        val openText = matcher.stripWake("$finishedText $partial")
+        // Replayed audio starts mid-word, which the decoder hears as a stray "the" or "uh".
+        val openText = CommandMatcher.dropLeadingNoise(matcher.stripWake("$finishedText $partial"))
 
         if (openText.isNotBlank() && transcriber == null) openTranscriber() else transcriber?.write(samples, count)
         val betterText = transcriber?.partial?.let(matcher::stripWake).orEmpty()
@@ -95,17 +100,26 @@ internal class UtteranceAssembler(
         } else quietChunks++
 
         if (constrainedEnded) {
-            constrainedText = "$constrainedText ${matcher.stripWake(constrained.result())}".trim()
+            val result = constrained.result()
+            if (wakeInDoubt && !confirmsWake(result)) return
+            constrainedText = "$constrainedText ${matcher.stripWake(result)}".trim()
         }
         // Compare only once speech has settled: the open transcript is often revised at the end of an utterance.
-        val command = if (quietChunks >= COMMAND_QUIET_CHUNKS) matcher.arbitrate(constrainedText, openText) else null
+        // In a noisy room the constrained decoder may miss the silence. Its partial counts only at the last moment,
+        // because an unfinished "next reel" also looks like "next".
+        val requestEnded = openText.isNotBlank() && (quietChunks >= REQUEST_QUIET_CHUNKS || chunksSinceStart >= MAX_REQUEST_CHUNKS)
+        if (requestEnded && wakeInDoubt && !confirmsWake(constrained.partial())) return
+        val command = when {
+            requestEnded -> matcher.arbitrate("$constrainedText ${matcher.stripWake(constrained.partial())}", openText)
+            quietChunks >= COMMAND_QUIET_CHUNKS -> matcher.arbitrate(constrainedText, openText)
+            else -> null
+        }
         when {
             command != null -> {
                 end(cancelTranscriber = true)
                 listener.onCommand(command)
             }
-            openText.isNotBlank() && (quietChunks >= REQUEST_QUIET_CHUNKS || chunksSinceStart >= MAX_REQUEST_CHUNKS) ->
-                dispatch(openText)
+            requestEnded -> dispatch(openText)
             openText.isBlank() && chunksSinceStart >= NO_SPEECH_CHUNKS -> {
                 end(cancelTranscriber = true)
                 listener.onNothingHeard()
@@ -125,12 +139,23 @@ internal class UtteranceAssembler(
         wakeStreak = if (partial.endsWith(matcher.wakePhrase)) wakeStreak + 1 else 0
         if (wakeStreak >= WAKE_CHUNKS) {
             begin()
+            wakeInDoubt = true
             listener.onWake()
         }
     }
 
+    /** Other talk can sound like the wake phrase for a moment. If so, drop it: it must never reach the LLM. */
+    private fun confirmsWake(constrainedResult: String): Boolean {
+        wakeInDoubt = false
+        if (LaunchableAppCatalog.normalize(constrainedResult).contains(matcher.wakePhrase)) return true
+        end(cancelTranscriber = true)
+        listener.onFalseWake()
+        return false
+    }
+
     private fun begin() {
         dictating = true
+        wakeInDoubt = false
         wakeStreak = 0
         chunksSinceStart = 0
         quietChunks = 0

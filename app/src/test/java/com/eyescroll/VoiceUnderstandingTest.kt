@@ -66,6 +66,7 @@ class VoiceUnderstandingTest {
             override fun onCommand(command: String) { events += "command:$command" }
             override fun onRequest(transcripts: List<String>) { events += "request:$transcripts" }
             override fun onNothingHeard() { events += "nothing" }
+            override fun onFalseWake() { events += "false wake" }
         })
         assembler.dictationAllowed = true
         repeat(chunks) { assembler.feed(ShortArray(1600), 1600) }
@@ -89,7 +90,7 @@ class VoiceUnderstandingTest {
         }
         run(
             40,
-            Script("hey bobby" to false, "hey bobby" to false, "hey bobby [unk]" to false),
+            Script("hey bobby" to false, "hey bobby" to false, *Array(40) { "hey bobby [unk]" to false }),
             Script("" to false, "" to false, "tex pre a i'm late" to false, *Array(40) { "tex pre a i'm late" to false }),
             better
         )
@@ -99,6 +100,16 @@ class VoiceUnderstandingTest {
     @Test fun `stops waiting when nobody speaks`() {
         run(110, Script("hey bobby" to false, "hey bobby" to false), Script())
         assertEquals(listOf("wake", "nothing"), events)
+    }
+
+    @Test fun `drops the request when the wake phrase was a false alarm`() {
+        run(
+            40,
+            Script("hey bobby" to false, "hey bobby" to false, *Array(40) { "[unk]" to false }),
+            Script("" to false, "" to false, *Array(40) { "keys on the table" to false })
+        )
+        assertEquals("false wake", events.last())
+        assertEquals(emptyList<String>(), events.filter { it.startsWith("request") || it.startsWith("command") })
     }
 
     @Test fun `background talk before the wake phrase is never dictated`() {

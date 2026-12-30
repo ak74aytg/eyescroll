@@ -53,6 +53,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
     private var agentName = "bobby"
     @Volatile private var commandModeEnabled = false
     @Volatile private var dictating = false
+    private var commandModeBeforeWake = false
     private var mediaFocus: AudioFocusRequest? = null
     private val followUps = ConcurrentLinkedQueue<String>()
     private val earlierRequests = ArrayDeque<String>()
@@ -95,7 +96,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         val llmEnabled = EyeScrollSettings.isLlmEnabled(this)
         val usePhoneRecognizer = llmEnabled &&
             EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.PHONE_RECOGNIZER) &&
-            OnDeviceTranscriber.isAvailable(this)
+            hasOnDeviceRecognizer(this)
 
         setupExecutor.execute {
             var loadedModel: Model? = null
@@ -195,7 +196,19 @@ class VoiceScrollService : Service(), Assistant.Controls {
     /** The assembler reports from the audio thread. */
     private val speechListener = object : UtteranceAssembler.Listener {
         override fun onConstrained(text: String) = onMain { handleConstrained(LaunchableAppCatalog.normalize(text)) }
-        override fun onWake() = onMain { wake() }
+        override fun onWake() = onMain {
+            commandModeBeforeWake = commandModeEnabled
+            wake(alreadyDictating = true)
+        }
+        override fun onFalseWake() = onMain {
+            if (!dictating) return@onMain
+            stopListening()
+            // An agent request needs command mode, so never switch it off under one.
+            if (isBusy) resumeBusyView() else {
+                commandModeEnabled = commandModeBeforeWake
+                rest()
+            }
+        }
         override fun onInterim(text: String) = onMain {
             if (dictating) Assistant.update { it.copy(heard = text, heardIsFinal = false) }
         }
@@ -267,6 +280,8 @@ class VoiceScrollService : Service(), Assistant.Controls {
         Assistant.update { it.copy(heard = best, heardIsFinal = true) }
         for (transcript in transcripts) {
             val command = matcher.resolve(transcript) ?: continue
+            // Approval must be the best reading, not one of the guesses behind it.
+            if (command == "yes" && transcript != best) continue
             if (runKnownCommand(command)) return
         }
         when {
@@ -282,7 +297,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         }
     }
 
-    private fun wake() {
+    private fun wake(alreadyDictating: Boolean = false) {
         commandModeEnabled = true
         if (!EyeScrollSettings.isLlmEnabled(this)) {
             announceListening()
@@ -292,7 +307,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         setStatus("${agentDisplayName()} is listening · say your request")
         replies.stop()
         dictating = true
-        assembler?.startDictation()
+        if (!alreadyDictating) assembler?.startDictation()
         if (EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.QUIET_MEDIA)) quietMedia()
         Assistant.update { it.copy(heard = "", heardIsFinal = false) }
         show(Phase.LISTENING, message = if (isBusy) "Still working. Add something?" else "I'm listening")
@@ -414,7 +429,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
             "pause" -> "pause_tap"
             "stop" -> "stop_tap"
             "start" -> "start_tap"
-            "back" -> "back"
+            "back", "go back" -> "back"
             else -> null
         }
         if (simpleAction != null) {
@@ -472,7 +487,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 setStatus(if (direction == AudioManager.ADJUST_RAISE) "Media volume increased" else "Media volume decreased")
                 return true
             }
-            "close all" -> {
+            "close all", "go home" -> {
                 if (!requireCommandEnabled(EyeScrollSettings.COMMAND_CLOSE_ALL)) return true
                 if (ScrollAccessibilityService.goHome()) {
                     setStatus("Went Home · Android keeps background apps running")

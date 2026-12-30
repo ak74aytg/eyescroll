@@ -27,7 +27,21 @@ Voice commands are gated by a local wake state: say **“hey [agent name]”** t
 - The notification reports model download progress, continuous listening state, and the most recently recognized direction.
 - Accessibility setup status distinguishes enabled-in-settings from connected-to-the-process. If enabled but disconnected, the app directs the user back to Accessibility settings to reconnect.
 
+## Voice in LLM mode (December 2026)
+
+LLM mode used to replace the constrained grammar with open-vocabulary decoding for everything, including the wake phrase, which is why “open instagram” came out as other words. Both decoders now hear the same audio. Measured with synthetic US, UK and Scottish voices (72 command clips per condition) using the 40 MB US model:
+
+| | Before | Now |
+| --- | --- | --- |
+| Commands run correctly, clean audio | 34 / 72 | 72 / 72 |
+| Commands run correctly, with noise | 7 / 72 | 69 / 72 |
+
+These are synthetic voices, so expect real-world numbers to differ. The 128 MB `vosk-model-en-us-0.22-lgraph` was tried and rejected: it needed about five times the CPU and would not keep up on a phone.
+
 ## Architecture
+
+The lists below predate the Compose UI in places. The README's Implementation section is current.
+
 
 - `app/src/main/java/com/eyescroll/MainActivity.kt`: start/stop voice mode, request microphone permission, show Accessibility connection and microphone status, and provide scroll test buttons.
 - `app/src/main/java/com/eyescroll/VoiceScrollService.kt`: foreground microphone service, local command recognition, configurable wake gate, stepwise LLM planning plus per-action review, command-toggle enforcement, and Stop notification action. Open-vocabulary Vosk mode is used when LLM is enabled.
