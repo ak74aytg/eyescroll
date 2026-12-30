@@ -90,6 +90,10 @@ internal fun VoiceBox(
                         Icon(Icons.Default.Close, if (state.isBusy) "Stop the task" else "Close", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
+                // A one-step plan would only repeat the request.
+                AnimatedVisibility(state.isBusy && state.plan.size > 1 && !editing) {
+                    PlanList(state.plan, Modifier.padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 4.dp))
+                }
                 AnimatedVisibility(state.phase == Phase.CONFIRMING && !editing) { Question(onAnswer) }
             }
         }

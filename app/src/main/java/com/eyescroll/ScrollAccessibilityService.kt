@@ -520,6 +520,8 @@ class ScrollAccessibilityService : AccessibilityService() {
             mutableConnected.value = false
             foregroundPackageName = null
         }
+        // Does nothing when the user switched the service off.
+        AccessibilityLink.heal(this)
         return super.onUnbind(intent)
     }
 

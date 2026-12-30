@@ -12,7 +12,7 @@ EyeScroll is an Android app that sends screen gestures and system actions throug
 ## Setup and use
 
 1. Open EyeScroll and tap **Set up** next to Accessibility.
-2. In Android Accessibility settings, enable **EyeScroll voice navigation**. If Android shows **“This service is malfunctioning”**, toggle it off and back on, then return to EyeScroll. The app reports whether the service is enabled and connected.
+2. In Android Accessibility settings, enable **EyeScroll voice navigation**. If Android shows **“This service is malfunctioning”**, toggle it off and back on, then return to EyeScroll. If that keeps happening, see [Accessibility keeps disconnecting](#accessibility-keeps-disconnecting).
 3. Tap **Start listening**, allow notifications (Android 13+) and grant microphone permission. On first use, keep the phone online while the offline voice model downloads and installs.
 4. Say **“hey [agent name]”** to activate command mode. Say **“down”** or **“next”** to swipe up, **“up”** or **“previous”** to swipe down, **“left”**/ **“swipe left”** and **“right”**/ **“swipe right”** for horizontal swipes, or **“tap”**, **“play”**, **“pause”**, **“stop”**, and **“start”** to tap the center. Say **“back”** to go back one step. Say **“open [app name]”** to launch an installed app, **“close [app name]”** to send Back to that app when it is currently open, **“mute”** to mute the ringer, and **“volume up”**/ **“volume down”** to adjust media volume. **“Close all”** returns to Home; Android does not let EyeScroll force-stop all background apps. Say **“bye [agent name]”** to pause. Set the assistant name and command switches in Settings. Use the ongoing notification's **Stop listening** action to stop microphone use.
 
@@ -25,9 +25,28 @@ Connect an OpenAI-compatible provider in Settings, then turn on **AI mode**. Say
 - Tap the text in the box to correct it, then send it.
 - Say **“hey [name]”** again while a task runs to add to it. Say **“stop”** or tap the cross to cancel.
 - When a step is not clearly something you asked for, the box asks. Tap **Allow**, or say “hey [name], yes”.
+- For requests with more than one part, the box shows a short plan and ticks it off.
+- Before saying “done”, EyeScroll compares the final screen with what you asked. If it can't confirm the result, it keeps working, then tells you what it couldn't confirm. Turn this off with **Double-check results**.
+- Turn on **Ask before every step** to approve each tap, swipe and text entry yourself.
 - Direct commands such as “down” still work without the wake phrase after the first “hey [name]”, and never go to the provider.
 
 The microphone remains active while voice scrolling is running so EyeScroll can hear your wake and pause phrases. All speech recognition happens on the phone; the app does not record or send audio.
+
+## Accessibility keeps disconnecting
+
+Seen on Xiaomi, Redmi and POCO phones: the Accessibility switch still says “on”, but EyeScroll is not connected until you turn it off and on. When the phone closes the app, Android marks the service as crashed and reconnects it only by restarting the app. HyperOS blocks that restart unless **Autostart** is allowed.
+
+1. In EyeScroll, open **Settings → Staying connected → Open Autostart** and turn on EyeScroll.
+2. In **App info → Battery**, choose **No restrictions**.
+3. Optional: let EyeScroll repair the connection itself whenever you open it. Turn on USB debugging (on Xiaomi also **USB debugging (Security settings)**) and run this once from a computer:
+
+```bash
+adb shell pm grant com.eyescroll android.permission.WRITE_SECURE_SETTINGS
+```
+
+The grant survives restarts and updates, but not uninstalling. It allows changing any protected phone setting; EyeScroll only changes its own Accessibility entry and the main Accessibility switch. Undo it with `adb shell pm revoke` and the same arguments.
+
+**Staying connected** also shows why Android says the app last closed. If it says EyeScroll crashed, that is a bug in the app and not the phone's doing.
 
 ## Implementation
 
@@ -40,7 +59,9 @@ The microphone remains active while voice scrolling is running so EyeScroll can 
 - `VoiceModelInstaller` downloads and safely extracts the chosen English Vosk model to app-private storage on first use.
 - `PrivacyPolicyActivity` presents the in-app privacy policy.
 - `EyeScrollSettings` persists command switches, assistant name, provider endpoint/model, and an Android Keystore-encrypted API key.
-- `LlmCommandAgent` plans one action from each fresh accessibility tree and sends each proposed action through a separate safety-review call.
+- `AgentTask` runs one AI request: plan, act, and check. Its design follows [NVIDIA NOCA](https://github.com/NVIDIA/NOCA), scaled down to a phone. It keeps the plan, the requirements and the facts seen on earlier screens, and accepts “done” only when the final check cites evidence that really exists. No NOCA code is used.
+- `LlmCommandAgent` makes the model calls: the next action from a fresh accessibility tree, a separate safety review of that action, and the final check. A malformed reply gets one correction.
+- `AccessibilityLink` detects a dropped accessibility service, repairs it when allowed, and opens the phone's Autostart settings.
 - The Activity tab lists what was heard and done, with the raw planner and safety-review replies. It keeps at most 20 sessions in memory for the current app process; clearing or closing the process removes them.
 - `ScrollAccessibilityService` captures a structured tree, activates visible nodes, enters requested text, scrolls or drags controls, and sends system navigation actions for optional LLM tasks.
 - The project targets SDK 36, uses Android Gradle Plugin 8.10.1, Gradle 8.11.1, Kotlin 2.2.21, and Java/Kotlin bytecode target 17.

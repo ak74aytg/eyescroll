@@ -31,9 +31,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.eyescroll.AccessibilityLink
 import com.eyescroll.EyeScrollSettings
 import com.eyescroll.EyeScrollSettings.Option
 import com.eyescroll.VoiceModel
@@ -45,6 +47,7 @@ internal class SettingsActions(
     /** Turns AI mode on or off, asking for consent first when needed. */
     val setLlmEnabled: (Boolean) -> Unit,
     val testConnection: () -> Unit,
+    val copyGrantCommand: () -> Unit,
     val say: (String) -> Unit
 )
 
@@ -56,6 +59,7 @@ internal fun SettingsScreen(agentName: String, llmEnabled: Boolean, testing: Boo
         HearingPanel(actions)
         AiPanel(llmEnabled, testing, actions)
         CommandsPanel()
+        ConnectionPanel(actions)
     }
 
 @Composable
@@ -193,6 +197,36 @@ private fun CommandsPanel() = Panel {
                 }
             }
         }
+    }
+}
+
+/** Some phones, Xiaomi's above all, drop the accessibility service whenever they close the app. */
+@Composable
+private fun ConnectionPanel(actions: SettingsActions) = Panel {
+    val context = LocalContext.current
+    val lastShutdown = remember { AccessibilityLink.lastShutdown(context) }
+    val canRepair = remember { AccessibilityLink.canRepair(context) }
+    Expandable("Staying connected", if (canRepair) "Automatic repair is on" else "If Accessibility keeps disconnecting") {
+        if (AccessibilityLink.isXiaomi) {
+            val allowed = remember { AccessibilityLink.autostartAllowed(context) }
+            Text("1. Allow Autostart" + when (allowed) { true -> " · on"; false -> " · off"; null -> "" }, style = MaterialTheme.typography.labelLarge)
+            Quiet("Without it, HyperOS won't let Android reconnect me after closing the app. This matters most.")
+            TextButton({ AccessibilityLink.openAutostart(context) }) { Text("Open Autostart") }
+        }
+        Text(if (AccessibilityLink.isXiaomi) "2. Remove battery limits" else "Remove battery limits", style = MaterialTheme.typography.labelLarge)
+        Quiet("In App info, open Battery and choose “No restrictions” or “Unrestricted”.")
+        TextButton({ AccessibilityLink.openAppInfo(context) }) { Text("Open App info") }
+        Text("Automatic repair" + if (canRepair) " · on" else "", style = MaterialTheme.typography.labelLarge)
+        if (canRepair) Quiet("If Accessibility disconnects, I switch it off and on for you when you open the app.")
+        else {
+            Quiet(
+                "Optional, needs a computer once. This command lets me switch Accessibility off and on myself. It also allows " +
+                    "changing other protected phone settings, which I never do. On Xiaomi, first turn on “USB debugging (Security settings)”."
+            )
+            Text(AccessibilityLink.grantCommand(context), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+            TextButton(actions.copyGrantCommand) { Text("Copy command") }
+        }
+        if (lastShutdown != null) Quiet("Last time I was closed: $lastShutdown", Modifier.padding(top = 8.dp))
     }
 }
 

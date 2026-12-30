@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.eyescroll.AgentConsoleStore
+import com.eyescroll.Check
 import java.text.DateFormat
 import java.util.Date
 
@@ -61,6 +62,22 @@ private fun SessionCard(session: AgentConsoleStore.Session, modifier: Modifier) 
         session.outcome.ifBlank { "Working on it" }, Modifier.padding(top = 4.dp),
         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary
     )
+    if (session.plan.size > 1) PlanList(session.plan, Modifier.padding(top = 10.dp))
+    if (session.checks.isNotEmpty()) Column(Modifier.padding(top = 10.dp)) {
+        Text("Final check", style = MaterialTheme.typography.labelLarge)
+        session.checks.forEach { check ->
+            val ok = check.status == Check.Status.SATISFIED
+            MarkedLine(
+                if (ok) Mark.DONE else Mark.PROBLEM, check.requirement,
+                description = when (check.status) {
+                    Check.Status.SATISFIED -> "Confirmed"
+                    Check.Status.UNMET -> "Not done"
+                    Check.Status.UNKNOWN -> "Not confirmed"
+                },
+                detail = if (ok) "" else check.reason
+            )
+        }
+    }
     if (session.replies.isNotEmpty()) {
         Spacer(Modifier.height(4.dp))
         Expandable("AI replies", if (session.replies.size == 1) "1 message" else "${session.replies.size} messages") {

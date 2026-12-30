@@ -1,8 +1,10 @@
 package com.eyescroll.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -14,10 +16,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
@@ -41,7 +47,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.eyescroll.PlanStep
 
 /** A full-width button that gives slightly under the finger. */
 @Composable
@@ -126,3 +134,51 @@ internal fun Pill(text: String, background: Color, content: Color, modifier: Mod
     Box(modifier.clip(MaterialTheme.shapes.small).background(background).padding(horizontal = 12.dp, vertical = 6.dp)) {
         Text(text, style = MaterialTheme.typography.labelMedium, color = content)
     }
+
+internal enum class Mark { TODO, ACTIVE, DONE, PROBLEM }
+
+/** The agent's plan as a checklist. */
+@Composable
+internal fun PlanList(plan: List<PlanStep>, modifier: Modifier = Modifier) = Column(modifier) {
+    plan.forEach { step ->
+        when (step.state) {
+            PlanStep.State.DONE -> MarkedLine(Mark.DONE, step.goal, "Done")
+            PlanStep.State.ACTIVE -> MarkedLine(Mark.ACTIVE, step.goal, "In progress")
+            PlanStep.State.TODO -> MarkedLine(Mark.TODO, step.goal, "Not started")
+        }
+    }
+}
+
+/** A line with a status mark. [description] says the mark in words for TalkBack. */
+@Composable
+internal fun MarkedLine(mark: Mark, text: String, description: String, detail: String = "") {
+    val colors = MaterialTheme.colorScheme
+    val color by animateColorAsState(
+        when (mark) {
+            Mark.TODO -> colors.outline
+            Mark.ACTIVE, Mark.DONE -> colors.primary
+            Mark.PROBLEM -> colors.error
+        }, label = "mark"
+    )
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp).semantics(mergeDescendants = true) { stateDescription = description },
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+            when (mark) {
+                Mark.DONE -> Icon(Icons.Default.CheckCircle, null, tint = color)
+                Mark.PROBLEM -> Icon(Icons.Default.Warning, null, tint = color)
+                Mark.ACTIVE -> Box(Modifier.size(12.dp).background(color, CircleShape))
+                Mark.TODO -> Box(Modifier.size(12.dp).border(2.dp, color, CircleShape))
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        Column {
+            Text(
+                text, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = if (mark == Mark.TODO || mark == Mark.DONE) colors.onSurfaceVariant else colors.onSurface
+            )
+            if (detail.isNotEmpty()) Quiet(detail)
+        }
+    }
+}

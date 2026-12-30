@@ -17,7 +17,6 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import org.json.JSONArray
 import org.vosk.Model
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
@@ -411,7 +410,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
         mainHandler.removeCallbacks(settle)
         if (stopping || engine == null) return
         val phase = if (commandModeEnabled) Phase.READY else Phase.SLEEPING
-        Assistant.update { it.copy(phase = phase, message = "", step = 0, floating = false) }
+        Assistant.update { it.copy(phase = phase, message = "", step = 0, plan = emptyList(), floating = false) }
     }
 
     /** Keep commands this app already understands completely on-device. */
@@ -446,10 +445,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 else -> EyeScrollSettings.COMMAND_TAP
             }
             if (!requireCommandEnabled(commandKey)) return true
-            if (!ScrollAccessibilityService.isConnected()) {
-                setStatus("Command ignored · accessibility disconnected")
-                return true
-            }
+            if (!requireAccessibility()) return true
             when (simpleAction) {
                 "down" -> ScrollAccessibilityService.scrollDown()
                 "up" -> ScrollAccessibilityService.scrollUp()
@@ -458,7 +454,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 "tap", "play_tap", "pause_tap", "stop_tap", "start_tap" -> ScrollAccessibilityService.tapCenter()
                 "back" -> {
                     if (ScrollAccessibilityService.goBack()) setStatus("Went back one step")
-                    else setStatus("Back action failed · accessibility disconnected")
+                    else requireAccessibility()
                     return true
                 }
             }
@@ -492,7 +488,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 if (ScrollAccessibilityService.goHome()) {
                     setStatus("Went Home · Android keeps background apps running")
                 } else {
-                    setStatus("Could not return Home · accessibility disconnected")
+                    requireAccessibility()
                 }
                 return true
             }
@@ -503,10 +499,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
             val app = appsBySpokenName[requestedName]
             if (app == null) return false
             if (!requireCommandEnabled(EyeScrollSettings.COMMAND_CLOSE_APP)) return true
-            if (!ScrollAccessibilityService.isConnected()) {
-                setStatus("Command ignored · accessibility disconnected")
-                return true
-            }
+            if (!requireAccessibility()) return true
             if (ScrollAccessibilityService.closeAppWithBack(app.packageName)) {
                 setStatus("Sent Back to ${app.displayName} · Android may keep it in Recents")
             } else {
@@ -533,6 +526,17 @@ class VoiceScrollService : Service(), Assistant.Controls {
         return false
     }
 
+    /** Starts a reconnect when the service is gone. The user has to repeat the command. */
+    private fun requireAccessibility(): Boolean {
+        if (ScrollAccessibilityService.isConnected()) return true
+        AccessibilityLink.heal(this)
+        setStatus(
+            if (AccessibilityLink.isEnabled(this) && AccessibilityLink.canRepair(this)) "Reconnecting Accessibility · try again in a few seconds"
+            else "Accessibility is disconnected · open EyeScroll to fix it"
+        )
+        return false
+    }
+
     private fun requireCommandEnabled(command: String): Boolean {
         if (EyeScrollSettings.isCommandEnabled(this, command)) return true
         setStatus("That command is disabled in EyeScroll settings")
@@ -546,12 +550,18 @@ class VoiceScrollService : Service(), Assistant.Controls {
     @Volatile private var awaitingAnswer = false
 
     private fun startRequest(command: String, otherTranscripts: List<String>) {
+        // Without the service the agent would plan against an empty screen.
+        if (!requireAccessibility()) {
+            finish(Phase.PROBLEM, currentStatus, PROBLEM_MS)
+            return
+        }
         val sequence = commandSequence.incrementAndGet()
         busySequence.set(sequence)
         followUps.clear()
         answers.clear()
         val earlier = earlierRequests.toList()
         setStatus("Planning command with your configured LLM")
+        Assistant.update { it.copy(plan = emptyList()) }
         show(Phase.THINKING, "Thinking")
         commandExecutor.execute {
             val consoleId = AgentConsoleStore.start(command)
@@ -565,7 +575,7 @@ class VoiceScrollService : Service(), Assistant.Controls {
                     consoleId, "Agent error",
                     "${error.javaClass.simpleName}: ${error.message ?: "LLM request failed"}".take(500)
                 )
-                Outcome(false, "Something went wrong. Check the Activity tab.")
+                AgentTask.Outcome(false, "Something went wrong. Check the Activity tab.")
             }
             AgentConsoleStore.finish(consoleId, outcome?.message ?: "Stopped")
             mainHandler.post {
@@ -588,8 +598,6 @@ class VoiceScrollService : Service(), Assistant.Controls {
         }
     }
 
-    private class Outcome(val success: Boolean, val message: String)
-
     /** Works through one request step by step. Returns null when it was cancelled. */
     private fun runAgent(
         command: String,
@@ -597,49 +605,34 @@ class VoiceScrollService : Service(), Assistant.Controls {
         earlier: List<String>,
         sequence: Long,
         consoleId: Long
-    ): Outcome? {
-        val installedApps = appsBySpokenName.values.map { it.displayName }.distinct()
-        val agent = LlmCommandAgent(EyeScrollSettings.llmConfig(this)) { phase, response ->
-            AgentConsoleStore.addReply(consoleId, phase, response)
+    ): AgentTask.Outcome? {
+        val host = object : AgentHost {
+            override fun isCurrent() = agentSessionIsCurrent(sequence)
+            override fun takeFollowUps() = generateSequence { followUps.poll() }.toList()
+            override fun hasFollowUps() = followUps.isNotEmpty()
+            override fun screen() = ScrollAccessibilityService.captureScreenTree()
+            override fun isAllowed(action: LlmCommandAgent.Action) = isAgentActionEnabled(action)
+            override fun perform(action: LlmCommandAgent.Action) = executeAgentAction(action)
+            override fun showPlan(plan: List<PlanStep>) {
+                AgentConsoleStore.setPlan(consoleId, plan)
+                mainHandler.post { if (isCurrent()) Assistant.update { it.copy(plan = plan) } }
+            }
+            override fun showProgress(step: Int, message: String) { progress(sequence, step, message) }
+            override fun showChecks(checks: List<Check>) = AgentConsoleStore.setChecks(consoleId, checks)
+            override fun ask(step: Int, summary: String, reason: String) = askUser(sequence, step, summary, reason)
+            override fun settle() = Thread.sleep(AFTER_ACTION_DELAY_MS)
+            override fun log(phase: String, text: String) = AgentConsoleStore.addReply(consoleId, phase, text)
         }
-        val history = mutableListOf<String>()
-        val additions = mutableListOf<String>()
-        for (stepNumber in 1..MAX_AGENT_STEPS) {
-            if (!agentSessionIsCurrent(sequence)) return null
-            while (true) additions.add(followUps.poll() ?: break)
-            val context = LlmCommandAgent.RequestContext(otherTranscripts, additions.toList(), earlier)
-            val screen = ScrollAccessibilityService.captureScreenTree()
-            val step = agent.nextStep(command, context, screen.toJson(), history, installedApps)
-            if (!agentSessionIsCurrent(sequence)) return null
-            if (step.done) {
-                if (followUps.isNotEmpty()) continue
-                return Outcome(true, step.summary.take(140).ifBlank { "Done" })
-            }
-            val action = step.action ?: error("The LLM did not provide the next action.")
-            if (!isAgentActionEnabled(action)) {
-                return Outcome(false, "Turn on “${action.type.replace('_', ' ')}” in Settings to continue")
-            }
-            val targetContext = if (action.nodeId.isNotBlank()) screen.contextFor(action.nodeId) else JSONArray()
-            progress(sequence, stepNumber, step.summary)
-            val review = agent.review(command, context, action, targetContext, history)
-            if (!agentSessionIsCurrent(sequence)) return null
-            if (!review.safe) {
-                AgentConsoleStore.addReply(consoleId, "Asked you", "${step.summary}\n${review.reason}")
-                val allowed = askUser(sequence, stepNumber, step.summary, review.reason)
-                if (!agentSessionIsCurrent(sequence)) return null
-                AgentConsoleStore.addReply(consoleId, "Your answer", if (allowed) "Allowed" else "Not allowed")
-                if (!allowed) return Outcome(false, "Stopped before: ${step.summary.take(100)}")
-            }
-            when (executeAgentAction(action)) {
-                AgentActionResult.BLOCKED -> return Outcome(false, "Android blocked: ${step.summary.take(100)}")
-                AgentActionResult.STALE -> history.add("$stepNumber: target changed; inspect the new screen")
-                AgentActionResult.DONE -> {
-                    history.add("$stepNumber: ${step.summary.take(100)} (${action.type})")
-                    if (action.type != "wait") Thread.sleep(AFTER_ACTION_DELAY_MS)
-                }
-            }
-        }
-        return Outcome(false, "Paused after $MAX_AGENT_STEPS steps to avoid a loop")
+        return AgentTask(
+            brain = LlmCommandAgent(EyeScrollSettings.llmConfig(this), host::log),
+            host = host,
+            command = command,
+            otherTranscripts = otherTranscripts,
+            earlierRequests = earlier,
+            installedApps = appsBySpokenName.values.map { it.displayName }.distinct(),
+            askEveryStep = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.ASK_EVERY_STEP),
+            checkResult = EyeScrollSettings.isOptionEnabled(this, EyeScrollSettings.Option.CHECK_RESULT)
+        ).run()
     }
 
     private fun progress(sequence: Long, step: Int, summary: String) = mainHandler.post {
@@ -701,16 +694,16 @@ class VoiceScrollService : Service(), Assistant.Controls {
         return required.all { EyeScrollSettings.isCommandEnabled(this, it) }
     }
 
-    private fun executeAgentAction(action: LlmCommandAgent.Action): AgentActionResult {
+    private fun executeAgentAction(action: LlmCommandAgent.Action): AgentHost.Result {
         return when (action.type) {
             "open_app" -> {
-                val app = appsBySpokenName[LaunchableAppCatalog.normalize(action.value)] ?: return AgentActionResult.BLOCKED
+                val app = appsBySpokenName[LaunchableAppCatalog.normalize(action.value)] ?: return AgentHost.Result.BLOCKED
                 try {
                     startActivity(app.launchIntent())
-                    AgentActionResult.DONE
+                    AgentHost.Result.DONE
                 } catch (error: RuntimeException) {
                     Log.w(TAG, "Android blocked agent app launch for ${app.displayName}", error)
-                    AgentActionResult.BLOCKED
+                    AgentHost.Result.BLOCKED
                 }
             }
             "click_node", "long_click_node", "set_text", "scroll_node", "drag_node" -> {
@@ -723,18 +716,16 @@ class VoiceScrollService : Service(), Assistant.Controls {
                 }
                 if (ScrollAccessibilityService.performScreenNodeAction(
                         action.nodeId, action.signature, operation, action.value, action.direction, action.coordinates
-                    )) AgentActionResult.DONE else AgentActionResult.STALE
+                    )) AgentHost.Result.DONE else AgentHost.Result.STALE
             }
-            "swipe" -> if (ScrollAccessibilityService.swipe(action.direction)) AgentActionResult.DONE else AgentActionResult.STALE
-            "back" -> if (ScrollAccessibilityService.goBack()) AgentActionResult.DONE else AgentActionResult.STALE
-            "home" -> if (ScrollAccessibilityService.goHome()) AgentActionResult.DONE else AgentActionResult.STALE
-            "open_system_panel" -> if (ScrollAccessibilityService.openSystemPanel(action.value)) AgentActionResult.DONE else AgentActionResult.STALE
-            "wait" -> { Thread.sleep(action.durationMs); AgentActionResult.DONE }
-            else -> AgentActionResult.BLOCKED
+            "swipe" -> if (ScrollAccessibilityService.swipe(action.direction)) AgentHost.Result.DONE else AgentHost.Result.STALE
+            "back" -> if (ScrollAccessibilityService.goBack()) AgentHost.Result.DONE else AgentHost.Result.STALE
+            "home" -> if (ScrollAccessibilityService.goHome()) AgentHost.Result.DONE else AgentHost.Result.STALE
+            "open_system_panel" -> if (ScrollAccessibilityService.openSystemPanel(action.value)) AgentHost.Result.DONE else AgentHost.Result.STALE
+            "wait" -> { Thread.sleep(action.durationMs); AgentHost.Result.DONE }
+            else -> AgentHost.Result.BLOCKED
         }
     }
-
-    private enum class AgentActionResult { DONE, STALE, BLOCKED }
 
     private fun fail(message: String, error: Exception) {
         Log.e(TAG, message, error)
@@ -852,7 +843,6 @@ class VoiceScrollService : Service(), Assistant.Controls {
         private const val MODE_INDICATOR_DURATION_MS = 2_800L
         private const val ACTION_STOP = "com.eyescroll.action.STOP_VOICE_SCROLL"
         private const val AFTER_ACTION_DELAY_MS = 850L
-        private const val MAX_AGENT_STEPS = 30
         private const val MAX_EARLIER_REQUESTS = 3
         private const val NOT_BUSY = -1L
         private const val COMMAND_RESULT_MS = 1_800L

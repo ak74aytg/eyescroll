@@ -25,7 +25,7 @@ Voice commands are gated by a local wake state: say **“hey [agent name]”** t
 - App launching is subject to Android's background activity launch rules. EyeScroll tries the request and reports if Android blocks it; launch behavior must be verified on the user's Android 16 device and may vary by device policy.
 - On first use, `VoiceModelInstaller` downloads the official Vosk small US English model (about 40 MB) over HTTPS and extracts it to app-private storage. Later sessions run offline. Audio is not recorded or saved by the app.
 - The notification reports model download progress, continuous listening state, and the most recently recognized direction.
-- Accessibility setup status distinguishes enabled-in-settings from connected-to-the-process. If enabled but disconnected, the app directs the user back to Accessibility settings to reconnect.
+- Accessibility setup status distinguishes enabled-in-settings from connected-to-the-process. If enabled but disconnected, `AccessibilityLink` waits for Android to connect it, repairs it if the app holds `WRITE_SECURE_SETTINGS`, and otherwise directs the user to Accessibility settings.
 
 ## Voice in LLM mode (December 2026)
 
@@ -37,6 +37,18 @@ LLM mode used to replace the constrained grammar with open-vocabulary decoding f
 | Commands run correctly, with noise | 7 / 72 | 69 / 72 |
 
 These are synthetic voices, so expect real-world numbers to differ. The 128 MB `vosk-model-en-us-0.22-lgraph` was tried and rejected: it needed about five times the CPU and would not keep up on a phone.
+
+## Accessibility disconnects on HyperOS (December 2026)
+
+Reported on a POCO X6, HyperOS 3.0.302.0, Android 16: after a day or so the service is enabled but not connected.
+
+- In Android 16's `AccessibilityServiceConnection`, the death of the app's process puts the service on a crashed list. `AccessibilityManagerService` skips crashed services when binding. An entry is cleared when the restarted service connects, when the service is switched off, or when the app is updated.
+- Reports from other HyperOS users say that the restart is refused while Autostart is off, that battery settings alone do not help, and that `accessibility_enabled` may also be set to 0.
+- Not yet confirmed on the user's phone: that this is the cause, that the Autostart status can be read there (app operation 10008), and that the repair works. **Settings → Staying connected** shows the last exit reason. `adb shell dumpsys accessibility` shows the crashed list.
+
+## NOCA-style agent (December 2026)
+
+Taken from NOCA: a plan of outcomes, requirements fixed by the request, a ledger of facts, approvals for one exact action, an assessor whose evidence the controller verifies, and one correction for malformed replies. Left out because they do not fit a phone: sandboxes and virtual machines, parallel steps, browser and terminal tools, MCP servers, and tasks that survive a restart.
 
 ## Architecture
 

@@ -59,7 +59,10 @@ internal data class Setup(
     val accessibilityEnabled: Boolean,
     val accessibilityConnected: Boolean,
     val microphone: Boolean,
-    val notifications: Boolean
+    val notifications: Boolean,
+    /** False when this phone is known to disconnect the service in the background. */
+    val staysConnected: Boolean,
+    val reconnecting: Boolean = false
 ) {
     val ready get() = accessibilityConnected && microphone
 }
@@ -78,6 +81,7 @@ internal fun HomeScreen(
     onFixAccessibility: () -> Unit,
     onFixMicrophone: () -> Unit,
     onFixNotifications: () -> Unit,
+    onFixAutostart: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenPrivacy: () -> Unit
 ) {
@@ -120,9 +124,9 @@ internal fun HomeScreen(
         }
         Spacer(Modifier.height(16.dp))
 
-        AnimatedVisibility(!setup.ready || !setup.notifications) {
+        AnimatedVisibility(!setup.ready || !setup.notifications || !setup.staysConnected) {
             Column {
-                SetupPanel(setup, onFixAccessibility, onFixMicrophone, onFixNotifications)
+                SetupPanel(setup, onFixAccessibility, onFixMicrophone, onFixNotifications, onFixAutostart)
                 Spacer(Modifier.height(16.dp))
             }
         }
@@ -167,21 +171,27 @@ private fun explanation(state: Assistant.State, agentName: String, llmEnabled: B
 }
 
 @Composable
-private fun SetupPanel(setup: Setup, onAccessibility: () -> Unit, onMicrophone: () -> Unit, onNotifications: () -> Unit) =
+private fun SetupPanel(setup: Setup, onAccessibility: () -> Unit, onMicrophone: () -> Unit, onNotifications: () -> Unit, onAutostart: () -> Unit) =
     Panel(color = MaterialTheme.colorScheme.tertiaryContainer) {
         Text("Finish setting up", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
         SetupRow(
             "Accessibility",
-            if (setup.accessibilityEnabled && !setup.accessibilityConnected) "On, but not connected. Turn it off and on again."
-            else "Lets me scroll, tap and show the voice box.",
-            setup.accessibilityConnected, onAccessibility
+            when {
+                setup.accessibilityConnected || !setup.accessibilityEnabled -> "Lets me scroll, tap and show the voice box."
+                setup.reconnecting -> "Reconnecting. This takes a few seconds."
+                else -> "Your phone disconnected me. Turn it off and on again."
+            },
+            setup.accessibilityConnected, onAccessibility, busy = setup.reconnecting
+        )
+        if (!setup.staysConnected) SetupRow(
+            "Autostart", "Turn on EyeScroll in the list, so your phone stops disconnecting Accessibility.", false, onAutostart
         )
         SetupRow("Microphone", "Lets me hear you. Audio stays on this phone.", setup.microphone, onMicrophone)
         SetupRow("Notifications", "Optional. Shows when I'm listening.", setup.notifications, onNotifications)
     }
 
 @Composable
-private fun SetupRow(title: String, detail: String, done: Boolean, onFix: () -> Unit) {
+private fun SetupRow(title: String, detail: String, done: Boolean, onFix: () -> Unit, busy: Boolean = false) {
     val color = MaterialTheme.colorScheme.onTertiaryContainer
     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
@@ -191,7 +201,7 @@ private fun SetupRow(title: String, detail: String, done: Boolean, onFix: () -> 
         Spacer(Modifier.width(8.dp))
         AnimatedContent(done, label = title) { isDone ->
             if (isDone) Icon(Icons.Default.CheckCircle, "Done", Modifier.padding(10.dp).size(28.dp), tint = color)
-            else TextButton(onFix, colors = ButtonDefaults.textButtonColors(contentColor = color)) { Text("Set up") }
+            else TextButton(onFix, enabled = !busy, colors = ButtonDefaults.textButtonColors(contentColor = color)) { Text("Set up") }
         }
     }
 }

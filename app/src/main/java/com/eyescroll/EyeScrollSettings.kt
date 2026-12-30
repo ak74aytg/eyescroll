@@ -64,6 +64,8 @@ internal object EyeScrollSettings {
         FLOATING_BOX("Floating voice box", "Shows what I hear, over any app, after the wake phrase.", true),
         PHONE_RECOGNIZER("Use this phone's recognizer", "Android 13+. Offline and more accurate for full sentences.", true),
         QUIET_MEDIA("Pause media while I listen", "Keeps music and videos from drowning out your request.", true),
+        CHECK_RESULT("Double-check results", "Before saying “done”, compares the final screen with what you asked. One more AI call per request.", true),
+        ASK_EVERY_STEP("Ask before every step", "Waits for your OK before each tap, swipe or text entry.", false),
         SPOKEN_REPLIES("Speak replies", "Reads the result of a request aloud.", false)
     }
 

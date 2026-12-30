@@ -28,6 +28,8 @@ internal object Assistant {
         /** Model download progress, 0..100, or null when unknown. */
         val progress: Int? = null,
         val step: Int = 0,
+        /** The agent's plan for the current request. */
+        val plan: List<PlanStep> = emptyList(),
         val floating: Boolean = false
     ) {
         val isBusy get() = phase == Phase.THINKING || phase == Phase.WORKING || phase == Phase.CONFIRMING

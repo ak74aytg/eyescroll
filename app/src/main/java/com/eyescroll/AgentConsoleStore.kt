@@ -7,14 +7,19 @@ import kotlinx.coroutines.flow.asStateFlow
 /** Keeps a small, in-memory transcript of what was heard and done, for the Activity tab. */
 internal object AgentConsoleStore {
     data class Reply(val phase: String, val text: String, val timestampMillis: Long)
-    data class Session(val id: Long, val request: String, val startedAtMillis: Long, val replies: List<Reply>, val outcome: String)
+    data class Session(
+        val id: Long, val request: String, val startedAtMillis: Long, val replies: List<Reply>, val outcome: String,
+        val plan: List<PlanStep> = emptyList(), val checks: List<Check> = emptyList()
+    )
 
     private data class MutableSession(
         val id: Long,
         val request: String,
         val startedAtMillis: Long,
         val replies: MutableList<Reply> = mutableListOf(),
-        var outcome: String = ""
+        var outcome: String = "",
+        var plan: List<PlanStep> = emptyList(),
+        var checks: List<Check> = emptyList()
     )
 
     private val sessions = ArrayDeque<MutableSession>()
@@ -49,9 +54,22 @@ internal object AgentConsoleStore {
         publish()
     }
 
+    @Synchronized
+    fun setPlan(sessionId: Long, plan: List<PlanStep>) {
+        sessions.firstOrNull { it.id == sessionId }?.plan = plan
+        publish()
+    }
+
+    /** Sets the result of the final check. */
+    @Synchronized
+    fun setChecks(sessionId: Long, checks: List<Check>) {
+        sessions.firstOrNull { it.id == sessionId }?.checks = checks
+        publish()
+    }
+
     private fun publish() {
         mutableFeed.value = sessions.reversed().map { session ->
-            Session(session.id, session.request, session.startedAtMillis, session.replies.toList(), session.outcome)
+            Session(session.id, session.request, session.startedAtMillis, session.replies.toList(), session.outcome, session.plan, session.checks)
         }
     }
 

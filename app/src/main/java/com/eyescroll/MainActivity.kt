@@ -1,7 +1,8 @@
 package com.eyescroll
 
 import android.Manifest
-import android.content.ComponentName
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -69,7 +70,7 @@ class MainActivity : ComponentActivity() {
 
     private class Question(val title: String, val text: String, val accept: String, val onAccept: () -> Unit)
 
-    private var setup by mutableStateOf(Setup(false, false, false, false))
+    private var setup by mutableStateOf(Setup(false, false, false, false, false))
     private var agentName by mutableStateOf("")
     private var llmEnabled by mutableStateOf(false)
     private var testing by mutableStateOf(false)
@@ -96,6 +97,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refresh()
+        AccessibilityLink.heal(this)
     }
 
     @Composable
@@ -104,6 +106,7 @@ class MainActivity : ComponentActivity() {
         val state by Assistant.state.collectAsStateWithLifecycle()
         val level = Assistant.level.collectAsStateWithLifecycle()
         val connected by ScrollAccessibilityService.connected.collectAsStateWithLifecycle()
+        val reconnecting by AccessibilityLink.reconnecting.collectAsStateWithLifecycle()
         BackHandler(tab != Tab.HOME) { tab = Tab.HOME }
 
         Scaffold(
@@ -131,7 +134,7 @@ class MainActivity : ComponentActivity() {
                     ActivityScreen(sessions, AgentConsoleStore::clear, padding)
                 } else Column(Modifier.fillMaxSize().imePadding().verticalScroll(rememberScrollState()).padding(padding)) {
                     if (shown == Tab.HOME) HomeScreen(
-                        state, level, agentName, llmEnabled, setup.copy(accessibilityConnected = connected),
+                        state, level, agentName, llmEnabled, setup.copy(accessibilityConnected = connected, reconnecting = reconnecting),
                         onStart = { withAccessibilityDisclosure(::startListening) },
                         onStop = { VoiceScrollService.stop(this@MainActivity) },
                         onTalk = { Assistant.controls?.listen() },
@@ -141,11 +144,12 @@ class MainActivity : ComponentActivity() {
                         onFixNotifications = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                         },
+                        onFixAutostart = { AccessibilityLink.openAutostart(this@MainActivity) },
                         onOpenSettings = { tab = Tab.SETTINGS },
                         onOpenPrivacy = { startActivity(Intent(this@MainActivity, PrivacyPolicyActivity::class.java)) }
                     ) else SettingsScreen(
                         agentName, llmEnabled, testing, onNameSaved = ::refresh,
-                        actions = SettingsActions(VoiceScrollService::applySettings, ::changeLlm, ::testConnection, ::say)
+                        actions = SettingsActions(VoiceScrollService::applySettings, ::changeLlm, ::testConnection, ::copyGrantCommand, ::say)
                     )
                 }
             }
@@ -165,19 +169,20 @@ class MainActivity : ComponentActivity() {
         agentName = EyeScrollSettings.agentName(this).split(' ').joinToString(" ") { it.replaceFirstChar(Char::titlecase) }
         llmEnabled = EyeScrollSettings.isLlmEnabled(this)
         setup = Setup(
-            accessibilityEnabled = isAccessibilityEnabled(),
+            accessibilityEnabled = AccessibilityLink.isEnabled(this),
             accessibilityConnected = ScrollAccessibilityService.isConnected(),
             microphone = isGranted(Manifest.permission.RECORD_AUDIO),
-            notifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || isGranted(Manifest.permission.POST_NOTIFICATIONS)
+            notifications = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || isGranted(Manifest.permission.POST_NOTIFICATIONS),
+            staysConnected = !AccessibilityLink.needsAutostart(this)
         )
     }
 
     private fun isGranted(name: String) = ContextCompat.checkSelfPermission(this, name) == PackageManager.PERMISSION_GRANTED
 
-    private fun isAccessibilityEnabled(): Boolean {
-        val enabled = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
-        val expected = ComponentName(this, ScrollAccessibilityService::class.java).flattenToString()
-        return enabled.split(':').any { it.equals(expected, ignoreCase = true) }
+    private fun copyGrantCommand() {
+        getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("EyeScroll command", AccessibilityLink.grantCommand(this)))
+        say("Copied. Run it on a computer connected to this phone.")
     }
 
     private fun startListening() {
@@ -196,7 +201,7 @@ class MainActivity : ComponentActivity() {
         if (preferences.getBoolean(LLM_DATA_DISCLOSURE_ACCEPTED, false)) return applyLlm(true)
         question = Question(
             "Share requests with your AI provider?",
-            "For full-sentence requests, EyeScroll sends what it heard (including alternative transcriptions, additions, and your last three requests with their results), and a description of the current screen: visible labels, element types, coordinates and hierarchy. It goes to the HTTPS provider you configured. Each planned action is sent again for review, along with any text you ask it to type. Audio and screenshots are never sent. The provider may keep this data under its own policy.",
+            "For full-sentence requests, EyeScroll sends what it heard (including alternative transcriptions, additions, and your last three requests with their results), and a description of the current screen: visible labels, element types, coordinates and hierarchy. It goes to the HTTPS provider you configured. Each planned action is sent again for review, along with any text you ask it to type. Notes from earlier screens in the same request, and the final screen, are sent to check the result. Audio and screenshots are never sent. The provider may keep this data under its own policy.",
             "Turn on AI mode"
         ) {
             preferences.edit().putBoolean(LLM_DATA_DISCLOSURE_ACCEPTED, true).apply()
